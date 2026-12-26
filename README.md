@@ -2,6 +2,8 @@
 
 CPU-only solar cell semiconductor physics simulator: AM1.5G / AM0 / Mars-surface solar spectra, the **Shockley-Queisser detailed-balance efficiency limit**, and series-connected **multi-junction tandem** I-V / P-V curves. Pure Python + NumPy, dark semiconductor-lab renderer, MIT license.
 
+[日本語の実習ガイド](docs/measurements-ja.md) · [Reproduce the power balance](#reproduce-the-power-balance)
+
 ![photovolt demo](docs/demo.gif)
 
 ![photovolt proof sheet](docs/proof-sheet.png)
@@ -34,13 +36,39 @@ pip install -e .
 photovolt list
 photovolt render --preset perovskite-si-tandem -o tandem.png
 photovolt analyze --preset silicon-perc --temp 330
-photovolt analyze --preset concentrator-cpv --curves -o cpv.json
+photovolt analyze --preset concentrator-cpv --curves --points 401 -o cpv.json
 photovolt sheet -o docs/proof-sheet.png
 photovolt demo -o docs/demo.gif
 photovolt studio --port 8765
 ```
 
-`render` and `analyze` accept `--top-eg`, `--bottom-eg` (eV), `--temp` (K), `--concentration` (suns), `--dust` (Mars τ) and `--albedo`.
+`render` and `analyze` accept `--top-eg`, `--bottom-eg` (eV), `--temp` (K), `--concentration` (suns), `--dust` (Mars τ), `--albedo`, `--bifaciality`, `--nonradiative` and `--points`. Set the nonradiative multiplier to 1 for the radiative limit. Larger factors increase the diode dark current.
+
+Each junction must receive light within the model's spectral range. Preset bandgaps must decrease from the top material to the bottom. A single junction has no bottom override. For rear illumination, choose positive albedo and bifaciality values up to 1. The bifacial preset already supplies both. Invalid conditions exit with status 2 before export.
+
+## Reproduce the power balance
+
+Run the `cpv.json` example above. The 500-sun preset delivers about **23.984 W/cm²** at maximum power for 500,000 W/m² of incident irradiance, giving **47.97%** efficiency in this model. The JSON uses mA/cm² for current density and mW/cm² for power density. Multiplying either by 10 converts it to A/m² or W/m² respectively.
+
+```python
+import json
+import math
+from pathlib import Path
+
+data = json.loads(Path("cpv.json").read_text(encoding="utf-8"))
+iv = data["iv_curve"]
+i = data["iv_mpp_index"]
+pmp = 10 * iv["voltage_v"][i] * iv["current_ma_cm2"][i]
+incident = data["incident_irradiance_w_m2"]
+assert math.isclose(pmp / incident, data["efficiency"])
+assert math.isclose(sum(data["power_balance_w_m2"].values()), incident)
+print(f"{pmp:.1f} W/m² at {100 * data['efficiency']:.2f}% efficiency")
+```
+
+- `--curves` includes every I-V and P-V sample in descending voltage order. The first sample is open circuit, the last is short circuit, and `iv_mpp_index` identifies the maximum power point. The default is 400 samples. Any count of at least three preserves those three operating points. Use `-o -` to write JSON to stdout.
+- `spectrum_curve` includes all 1,111 irradiance samples from 280 to 2,500 nm at 2 nm spacing, including concentration and rear gain. Trapezoidal integration with respect to wavelength in nm recovers incident W/m².
+- `power_balance_w_m2` partitions incident power into transmission, thermalization, junction and fill-factor losses, and electrical output. The separate `losses` fields are fractions. The `absorbed` fraction is a subtotal.
+- The legacy `waste_heat_w_m2` field now gives an **upper bound** on heat from absorbed energy. Transmitted light is excluded. Radiative losses are included, so this value alone cannot predict cell temperature.
 
 ## Python API
 
@@ -54,12 +82,14 @@ sq = simulate_cell((1.34,))                  # radiative limit
 print(sq.efficiency, sq.voc, sq.ff)
 
 eg, eff = sq_curve("am15g")
-print(optimize_tandem(2, bottom=1.12))      # ((1.67, 1.12), 0.435)
+print(optimize_tandem(2, bottom=1.12))      # top ≈ 1.673 eV, efficiency ≈ 0.4354
 ```
 
 ## Model notes
 
-The spectra are parametric reconstructions, not the tabulated ASTM G-173 / ASTM E-490 standards, so absolute efficiencies can differ from reference SQ tables by about a percentage point. Cells are modelled with ideal diodes (n = 1), EQE = 1 and no series/shunt resistance; "practical" preset values add a non-radiative recombination multiplier chosen to match typical record-cell levels.
+The spectra are parametric teaching models normalized over the sampled wavelength range. For comparison with experiments, use measured spectra and device parameters. These presets assume ideal diodes (n = 1), EQE = 1 and zero resistive loss. The “practical” presets add illustrative nonradiative recombination.
+
+Within each wavelength interval, irradiance varies linearly. The solver splits intervals at the band edges and integrates both power and photon flux. Dark current uses the hemispherical Planck integral from the bandgap to infinity. For a series stack, the junction voltages add at common current. The current is capped at the weakest photocurrent, with no additional reverse-bias or breakdown current. The solver finds the peak of J × V before sampling the curve, so plot resolution does not set the reported efficiency.
 
 ## Development
 
@@ -68,6 +98,8 @@ pip install -e ".[dev]"
 pytest
 ruff check .
 ```
+
+`tests/test_numerics.py` checks analytic integrals on a synthetic spectrum, independent thermal photon-flux reference values, diode equations, curve endpoints, power units and CLI validation.
 
 ## License
 

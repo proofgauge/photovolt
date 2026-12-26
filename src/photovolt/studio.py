@@ -53,20 +53,23 @@ const el=Object.fromEntries(ids.map(k=>[k,document.getElementById(k)]));
 let touched={top:false,bottom:false,temp:false,conc:false,env:false};
 function conc(){return Math.pow(10,Number(el.conc.value));}
 function q(){const p=new URLSearchParams({preset:el.preset.value});
- for(const k of ["top","bottom","temp"]) if(touched[k]) p.set(k,el[k].value);
+ for(const k of ["top","bottom","temp"]) if(touched[k]&&!el[k].disabled) p.set(k,el[k].value);
  if(touched.conc) p.set("conc",conc().toFixed(3));
  if(touched.env) p.set("env",el.env.value);
  return p.toString();}
 function refresh(){
+ el.bottom.disabled=el.preset.selectedOptions[0].dataset.junctions==="1";
  document.getElementById("v_top").textContent=touched.top?Number(el.top.value).toFixed(2)+" eV":"preset";
- document.getElementById("v_bottom").textContent=touched.bottom?Number(el.bottom.value).toFixed(2)+" eV":"preset";
+ document.getElementById("v_bottom").textContent=el.bottom.disabled?"single junction":touched.bottom?Number(el.bottom.value).toFixed(2)+" eV":"preset";
  document.getElementById("v_temp").textContent=touched.temp?el.temp.value+" K":"preset";
  document.getElementById("v_conc").textContent=touched.conc?conc().toFixed(conc()<10?2:0)+" suns":"preset";
  document.getElementById("v_env").textContent=touched.env?Number(el.env.value).toFixed(2):"preset";
  const s=q(); document.getElementById("preview").src="/api/render.png?"+s;
  document.getElementById("dlPng").href="/api/render.png?"+s+"&download=1";
  document.getElementById("dlJson").href="/api/analysis.json?"+s;
- fetch("/api/analyze?"+s).then(r=>r.json()).then(d=>{document.getElementById("stats").textContent=
+ fetch("/api/analyze?"+s).then(r=>r.json()).then(d=>{if(s!==q())return;
+ if(d.error){document.getElementById("stats").textContent=d.error;return;}
+ document.getElementById("stats").textContent=
   "PRESET: "+d.preset+"\nSPECTRUM: "+d.spectrum+"  "+d.incident_irradiance_w_m2.toFixed(0)+" W/m2\nBANDGAPS: "+d.bandgaps_ev.map(x=>x.toFixed(2)).join(" / ")+" eV"+
   "\nEFFICIENCY: "+(d.efficiency*100).toFixed(2)+"%\nSQ LIMIT: "+(d.sq_efficiency*100).toFixed(2)+"%\nVoc: "+d.voc_v.toFixed(3)+" V\nJsc: "+d.jsc_ma_cm2.toFixed(2)+
   " mA/cm2\nFILL FACTOR: "+(d.fill_factor*100).toFixed(1)+"%\nSUBCELL Jsc: "+d.subcell_jsc_ma_cm2.map(x=>x.toFixed(2)).join(" / ")+
@@ -79,7 +82,10 @@ refresh();
 
 
 def studio_html() -> str:
-    options = "\n".join(f'<option value="{p.key}">{p.title}</option>' for p in PRESET_LIST)
+    options = "\n".join(
+        f'<option value="{p.key}" data-junctions="{len(p.bandgaps)}">{p.title}</option>'
+        for p in PRESET_LIST
+    )
     return _HTML.replace("__OPTIONS__", options)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import pairwise
 
 import numpy as np
 
@@ -46,7 +47,7 @@ PRESET_LIST: tuple[Preset, ...] = (
         practical_label="Mars array",
     ),
     Preset(
-        "concentrator-cpv", "Concentrator CPV 500x", "500-sun triple-junction CPV with thermal load telemetry",
+        "concentrator-cpv", "Concentrator CPV 500x", "Triple-junction CPV under concentrated sunlight",
         (1.88, 1.42, 0.67), ("GaInP", "GaAs", "Ge"), "am15g", temp=338.15, concentration=500.0,
         nonradiative=4.0, practical_label="CPV module",
     ),
@@ -75,19 +76,30 @@ def list_presets() -> tuple[Preset, ...]:
 def with_overrides(preset: Preset | str, **overrides: float | None) -> Preset:
     p = get_preset(preset) if isinstance(preset, str) else preset
     clean = {k: v for k, v in overrides.items() if v is not None}
-    if "top_eg" in clean or "bottom_eg" in clean:
-        gaps = list(p.bandgaps)
-        if clean.pop("top_eg", None) is not None:
-            gaps[0] = float(overrides["top_eg"])  # type: ignore[arg-type]
-        b = clean.pop("bottom_eg", None)
-        if b is not None and len(gaps) > 1:
-            gaps[-1] = float(b)
-        clean["bandgaps"] = tuple(gaps)
-    clean.pop("top_eg", None)
-    return replace(p, **clean)
+    gaps = list(p.bandgaps)
+    if "top_eg" in clean:
+        gaps[0] = float(clean.pop("top_eg"))
+    if "bottom_eg" in clean:
+        if len(gaps) == 1:
+            raise ValueError("A bottom bandgap requires a multi-junction preset")
+        gaps[-1] = float(clean.pop("bottom_eg"))
+    if any(upper <= lower for upper, lower in pairwise(gaps)):
+        raise ValueError("Preset bandgaps must decrease from the top material to the bottom")
+    if "dust_tau" in clean and p.spectrum != "mars":
+        raise ValueError("Dust optical depth applies only to the Mars spectrum")
+    if clean.get("albedo", 0) > 0 and clean.get("bifaciality", p.bifaciality) == 0:
+        raise ValueError("Positive rear albedo requires a non-zero bifaciality")
+    if tuple(gaps) != p.bandgaps:
+        labels = (f"{m} {g:g} eV" for m, g in zip(p.materials, gaps, strict=True))
+        p = replace(p, tagline=" / ".join(labels))
+    if p.key == "concentrator-cpv" and "concentration" in clean:
+        p = replace(p, title=f"Concentrator CPV {clean['concentration']:g}x")
+    return replace(p, bandgaps=tuple(gaps), **clean)
 
 
-def simulate(preset: Preset | str, **overrides: float | None) -> tuple[Preset, CellResult]:
+def simulate(
+    preset: Preset | str, *, points: int = 400, **overrides: float | None
+) -> tuple[Preset, CellResult]:
     p = with_overrides(preset, **overrides)
     res = simulate_cell(
         p.bandgaps,
@@ -98,53 +110,65 @@ def simulate(preset: Preset | str, **overrides: float | None) -> tuple[Preset, C
         albedo=p.albedo,
         bifaciality=p.bifaciality,
         nonradiative=p.nonradiative,
+        points=points,
     )
     return p, res
 
 
 def telemetry(p: Preset, res: CellResult) -> dict:
-    wl, irr = spectrum(p.spectrum, p.dust_tau)
+    """Return unrounded quantities with explicit units and the applied model inputs."""
+    balance = {
+        key: res.losses[key] * res.irradiance
+        for key in ("transmitted_below_bandgap", "thermalization", "junction_and_fill", "converted")
+    }
+    currents = [s.jsc for s in res.subcells]
     return {
         "preset": p.key,
         "title": p.title,
         "spectrum": p.spectrum,
         "bandgaps_ev": list(res.bandgaps),
         "materials": list(p.materials),
-        "temperature_k": p.temp,
-        "concentration_suns": p.concentration,
+        "temperature_k": res.temp,
+        "concentration_suns": res.concentration,
         "dust_tau": p.dust_tau if p.spectrum == "mars" else 0.0,
+        "albedo": p.albedo,
+        "bifaciality": p.bifaciality,
+        "nonradiative_multiplier": p.nonradiative,
         "rear_gain": res.gain - 1.0,
-        "incident_irradiance_w_m2": round(res.irradiance, 2),
-        "efficiency": round(res.efficiency, 5),
-        "sq_efficiency": round(res.sq_efficiency, 5),
-        "voc_v": round(res.voc, 4),
-        "jsc_ma_cm2": round(res.jsc, 3),
-        "fill_factor": round(res.ff, 4),
-        "vmp_v": round(res.vmp, 4),
-        "jmp_ma_cm2": round(res.jmp, 3),
-        "pmp_mw_cm2": round(res.pmp, 3),
-        "subcell_jsc_ma_cm2": [round(s.jsc, 3) for s in res.subcells],
-        "subcell_voc_v": [round(s.voc, 4) for s in res.subcells],
-        "current_mismatch": round(
-            (max(s.jsc for s in res.subcells) - min(s.jsc for s in res.subcells)) / max(s.jsc for s in res.subcells), 4
-        ),
-        "losses": {k: round(v, 4) for k, v in res.losses.items()},
-        "waste_heat_w_m2": round(res.irradiance * (1.0 - res.efficiency), 1),
+        "incident_irradiance_w_m2": res.irradiance,
+        "efficiency": res.efficiency,
+        "sq_efficiency": res.sq_efficiency,
+        "voc_v": res.voc,
+        "jsc_ma_cm2": res.jsc,
+        "fill_factor": res.ff,
+        "vmp_v": res.vmp,
+        "jmp_ma_cm2": res.jmp,
+        "pmp_mw_cm2": res.pmp,
+        "pmp_w_m2": res.pmp * 10.0,
+        "subcell_jsc_ma_cm2": currents,
+        "subcell_j0_ma_cm2": [s.j0 for s in res.subcells],
+        "subcell_voc_v": [s.voc for s in res.subcells],
+        "current_mismatch": (max(currents) - min(currents)) / max(currents),
+        "losses": dict(res.losses),
+        "power_balance_w_m2": balance,
+        "waste_heat_w_m2": balance["thermalization"] + balance["junction_and_fill"],
+        "waste_heat_basis": "Upper bound on heat from absorbed power. Includes radiative losses.",
     }
 
 
 def analysis_json(p: Preset, res: CellResult) -> dict:
+    """Export all samples so integration, the MPP and both intercepts are reproducible."""
     data = telemetry(p, res)
-    step = max(1, len(res.voltage) // 120)
+    data["iv_mpp_index"] = int(np.argmax(res.power))
     data["iv_curve"] = {
-        "voltage_v": [round(float(x), 4) for x in res.voltage[::step]],
-        "current_ma_cm2": [round(float(x), 4) for x in res.current[::step]],
-        "power_mw_cm2": [round(float(x), 4) for x in res.power[::step]],
+        "voltage_v": res.voltage.tolist(),
+        "current_ma_cm2": res.current.tolist(),
+        "power_mw_cm2": res.power.tolist(),
     }
     wl, irr = spectrum(p.spectrum, p.dust_tau)
     data["spectrum_curve"] = {
-        "wavelength_nm": [float(x) for x in wl[::10]],
-        "irradiance_w_m2_nm": [round(float(x) * p.concentration * res.gain, 5) for x in irr[::10]],
+        "wavelength_nm": wl.tolist(),
+        "irradiance_w_m2_nm": (irr * res.concentration * res.gain).tolist(),
     }
     return data
 

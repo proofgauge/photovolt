@@ -177,7 +177,8 @@ def test_cli_list_render_analyze(tmp_path, capsys):
     assert "concentrator-cpv" in capsys.readouterr().out
     png = tmp_path / "f.png"
     assert cli_main(["render", "--preset", "bifacial-utility", "--width", "480", "--height", "300", "-o", str(png)]) == 0
-    assert Image.open(png).size == (480, 300)
+    with Image.open(png) as frame:
+        assert frame.size == (480, 300)
     capsys.readouterr()
     assert cli_main(["analyze", "--preset", "perovskite-si-tandem", "--top-eg", "1.75"]) == 0
     data = json.loads(capsys.readouterr().out)
@@ -192,7 +193,8 @@ def test_cli_list_render_analyze(tmp_path, capsys):
 def test_cli_sheet(tmp_path):
     out = tmp_path / "sheet.png"
     assert cli_main(["sheet", "-o", str(out)]) == 0
-    w, h = Image.open(out).size
+    with Image.open(out) as sheet:
+        w, h = sheet.size
     assert w > 2000 and h > 900
 
 
@@ -212,23 +214,32 @@ def test_studio_server_endpoints():
     port = server.server_address[1]
     th = threading.Thread(target=server.serve_forever, daemon=True)
     th.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def read(path):
+        with urllib.request.urlopen(base + path, timeout=10) as response:
+            return response.read()
+
     try:
-        base = f"http://127.0.0.1:{port}"
-        assert b"PHOTOVOLT STUDIO" in urllib.request.urlopen(base + "/").read()
-        png = urllib.request.urlopen(base + "/api/render.png?preset=concentrator-cpv&conc=300").read()
+        assert b"PHOTOVOLT STUDIO" in read("/")
+        png = read("/api/render.png?preset=concentrator-cpv&conc=300")
         assert png[:8] == b"\x89PNG\r\n\x1a\n"
-        tel = json.loads(urllib.request.urlopen(base + "/api/analyze?preset=bifacial-utility&env=0.5").read())
+        tel = json.loads(read("/api/analyze?preset=bifacial-utility&env=0.5"))
         assert tel["preset"] == "bifacial-utility" and tel["rear_gain"] == pytest.approx(0.35)
-        mars = json.loads(urllib.request.urlopen(base + "/api/analyze?preset=martian-dust-array&env=1").read())
+        mars = json.loads(read("/api/analyze?preset=martian-dust-array&env=1"))
         assert mars["dust_tau"] == pytest.approx(3.0)
-        an = json.loads(urllib.request.urlopen(base + "/api/analysis.json?preset=silicon-perc&top=1.4").read())
+        an = json.loads(read("/api/analysis.json?preset=silicon-perc&top=1.4"))
         assert an["bandgaps_ev"] == [pytest.approx(1.4)] and an["iv_curve"]["voltage_v"]
-        with pytest.raises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(base + "/api/analyze?preset=bad")
-        assert e.value.code == 400
-        with pytest.raises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(base + "/missing")
-        assert e.value.code == 404
+        for path, expected in (
+            ("/api/analyze?preset=bad", 400),
+            ("/api/analyze?preset=perovskite-si-tandem&top=1", 400),
+            ("/missing", 404),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                read(path)
+            with e.value as error:
+                assert error.code == expected
     finally:
         server.shutdown()
         server.server_close()
+        th.join(timeout=10)

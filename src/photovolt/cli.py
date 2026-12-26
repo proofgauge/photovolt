@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from .presets import PRESET_KEYS, analysis_json, get_preset, list_presets, simulate, telemetry
+from .presets import PRESET_KEYS, analysis_json, list_presets, simulate, telemetry
 from .renderer import render_demo_gif, render_frame, render_proof_sheet
 from .studio import run_studio
 
@@ -19,6 +19,9 @@ def _sim_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--concentration", type=float, default=None, help="Solar concentration override (suns)")
     p.add_argument("--dust", type=float, default=None, help="Mars dust optical depth tau override")
     p.add_argument("--albedo", type=float, default=None, help="Rear ground albedo override (0..1)")
+    p.add_argument("--bifaciality", type=float, help="Rear-side response relative to front (0..1)")
+    p.add_argument("--nonradiative", type=float, help="Dark-current multiplier (1 = radiative limit)")
+    p.add_argument("--points", type=int, default=400, help="I-V samples including the MPP (minimum 3)")
 
 
 def _kw(args: argparse.Namespace) -> dict:
@@ -29,6 +32,9 @@ def _kw(args: argparse.Namespace) -> dict:
         "concentration": args.concentration,
         "dust_tau": args.dust,
         "albedo": args.albedo,
+        "bifaciality": args.bifaciality,
+        "nonradiative": args.nonradiative,
+        "points": args.points,
     }
 
 
@@ -48,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_an = sub.add_parser("analyze", help="Print or export detailed-balance telemetry as JSON")
     _sim_args(p_an)
-    p_an.add_argument("--curves", action="store_true", help="Include I-V / P-V and spectrum curves")
+    p_an.add_argument("--curves", action="store_true", help="Include full I-V, P-V and spectrum arrays")
     p_an.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
 
     p_sheet = sub.add_parser("sheet", help="Render the 3x2 proof sheet of all presets")
@@ -64,15 +70,23 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (ValueError, OSError, OverflowError) as exc:
+        parser.error(str(exc))
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "list":
         for p in list_presets():
             gaps = "/".join(f"{g:.2f}" for g in p.bandgaps)
             print(f"{p.key:22s} | {p.spectrum:5s} | {gaps:16s} eV | {p.title} — {p.tagline}")
         return 0
-    if args.command == "render":
-        get_preset(args.preset)
+    if args.command in ("render", "analyze"):
         p, res = simulate(args.preset, **_kw(args))
+    if args.command == "render":
         img = render_frame(p, res, args.width, args.height)
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -80,10 +94,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
     if args.command == "analyze":
-        p, res = simulate(args.preset, **_kw(args))
         data = analysis_json(p, res) if args.curves else telemetry(p, res)
-        text = json.dumps(data, indent=1)
-        if args.output:
+        text = json.dumps(data, indent=1, allow_nan=False)
+        if args.output and args.output != "-":
             out = Path(args.output)
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding="utf-8")

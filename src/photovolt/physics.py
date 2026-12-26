@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -11,7 +13,7 @@ Q = 1.602176634e-19  # C
 H = 6.62607015e-34  # J s
 C_LIGHT = 2.99792458e8  # m/s
 KB = 1.380649e-23  # J/K
-HC_EV_NM = 1239.841984  # eV nm
+HC_EV_NM = H * C_LIGHT * 1e9 / Q  # eV nm
 T_SUN = 5772.0
 AM0_IRRADIANCE = 1366.1  # W/m^2
 
@@ -19,14 +21,24 @@ WL = np.arange(280.0, 2500.0 + 1e-9, 2.0)  # nm
 
 
 def _trapz(y: np.ndarray, x: np.ndarray) -> float:
-    return float(np.trapezoid(y, x))
+    # Support NumPy 1.26, which predates np.trapezoid.
+    return float(np.sum(np.diff(x) * (y[:-1] + y[1:])) / 2.0)
+
+
+def _positive(value: float, name: str) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive")
 
 
 def planck_spectral(wl_nm: np.ndarray, temp: float) -> np.ndarray:
     """Blackbody spectral radiance per unit wavelength, W m^-2 sr^-1 nm^-1."""
+    _positive(temp, "Temperature (K)")
     lam = np.asarray(wl_nm, dtype=float) * 1e-9
+    if np.any(~np.isfinite(lam)) or np.any(lam <= 0):
+        raise ValueError("Wavelengths (nm) must be finite and positive")
     x = H * C_LIGHT / (lam * KB * temp)
-    return 2.0 * H * C_LIGHT**2 / lam**5 / np.expm1(x) * 1e-9
+    with np.errstate(over="ignore"):  # radiance vanishes in the high-energy tail
+        return 2.0 * H * C_LIGHT**2 / lam**5 / np.expm1(x) * 1e-9
 
 
 def _gauss(center: float, width: float, depth: float) -> np.ndarray:
@@ -61,9 +73,8 @@ def _am15g() -> np.ndarray:
 
 
 @lru_cache(maxsize=64)
-def _mars(tau_milli: int = 500) -> np.ndarray:
+def _mars(tau: float = 0.5) -> np.ndarray:
     """Martian surface spectrum: inverse-square AM0 at 1.524 AU, reddened by airborne dust."""
-    tau = tau_milli / 1000.0
     spec = _am0() / 1.524**2
     lam_um = WL / 1000.0
     dust = np.exp(-tau * (lam_um / 0.67) ** -0.9)  # dust removes blue light preferentially
@@ -76,12 +87,14 @@ def _mars(tau_milli: int = 500) -> np.ndarray:
 
 def spectrum(name: str = "am15g", dust_tau: float = 0.5) -> tuple[np.ndarray, np.ndarray]:
     """Return (wavelength_nm, spectral irradiance W m^-2 nm^-1) for am15g | am0 | mars."""
+    if not math.isfinite(dust_tau) or dust_tau < 0:
+        raise ValueError("Dust optical depth must be finite and non-negative")
     if name == "am15g":
         return WL.copy(), _am15g().copy()
     if name == "am0":
         return WL.copy(), _am0().copy()
     if name == "mars":
-        return WL.copy(), _mars(int(round(dust_tau * 1000))).copy()
+        return WL.copy(), _mars(float(dust_tau)).copy()
     raise KeyError(f"unknown spectrum: {name}")
 
 
@@ -97,13 +110,38 @@ def photon_flux_density(irr: np.ndarray) -> np.ndarray:
 @lru_cache(maxsize=4096)
 def blackbody_photon_flux_above(eg: float, temp: float) -> float:
     """Hemispherical blackbody photon flux (photons s^-1 m^-2) with energy >= eg (eV)."""
-    eg = round(float(eg), 5)
-    temp = round(float(temp), 3)
-    lam = np.arange(100.0, 30000.0, 1.0)
-    e_ev = HC_EV_NM / lam
-    radiance = planck_spectral(lam, temp) * 1e9  # per m
-    flux = np.pi * radiance / (H * C_LIGHT / (lam * 1e-9))
-    return _trapz(np.where(e_ev >= eg, flux, 0.0), lam * 1e-9)
+    _positive(temp, "Temperature (K)")
+    if not math.isfinite(eg) or eg < 0:
+        raise ValueError("Bandgap (eV) must be finite and non-negative")
+    # Integrate x²/(exp(x)-1) from x = Eg/kT to infinity. Expand the
+    # denominator as a geometric series and integrate each exponential exactly.
+    vt = KB * temp / Q
+    _positive(vt, "Thermal voltage")
+    x = float(eg) / vt
+    if x < 0.5:
+        # Near zero subtract the integrated Taylor series from 2*zeta(3).
+        z = x * x
+        tail = (
+            1 / 48
+            + z * (-1 / 4320 + z * (1 / 241920 + z * (-1 / 12096000 + z / 574801920)))
+        )
+        integral = 2.4041138063191885 - z * (0.5 - x / 6 + z * tail)
+    else:
+        decay = math.exp(-x)
+        integral = 0.0
+        weight = decay
+        n = 1
+        while weight:
+            term = weight * (x * x + 2 * x / n + 2 / n**2) / n
+            if integral + term == integral:
+                break
+            integral += term
+            n += 1
+            weight *= decay
+    try:
+        return 2 * math.pi * (KB * temp / H) ** 3 / C_LIGHT**2 * integral
+    except OverflowError as exc:
+        raise ValueError("Thermal photon flux exceeds numeric range") from exc
 
 
 @dataclass
@@ -142,22 +180,70 @@ class CellResult:
         return self.vmp * self.jmp
 
 
-def _photocurrent(irr: np.ndarray, e_hi: float, e_lo: float) -> float:
-    """Photocurrent density (A/m^2) from photons e_lo <= E < e_hi (eV), EQE = 1."""
-    e_ev = HC_EV_NM / WL
-    mask = (e_ev >= e_lo) & (e_ev < e_hi)
-    return Q * _trapz(np.where(mask, photon_flux_density(irr), 0.0), WL)
+def _band_integrals(irr: np.ndarray, lo: float, hi: float) -> tuple[float, float]:
+    """Absorbed W/m² and photocurrent A/m² for a wavelength interval in nm."""
+    lo, hi = max(lo, WL[0]), min(hi, WL[-1])
+    if hi <= lo:
+        return 0.0, 0.0
+    # Split grid intervals at the exact band edges, then integrate the
+    # piecewise-linear irradiance and its first moment (photon count).
+    start = np.searchsorted(WL, lo, side="right")
+    stop = np.searchsorted(WL, hi, side="left")
+    wl = np.concatenate(([lo], WL[start:stop], [hi]))
+    y = np.interp(wl, WL, irr)
+    left, right = wl[:-1], wl[1:]
+    moment = np.sum(np.diff(wl) * ((2 * left + right) * y[:-1] + (left + 2 * right) * y[1:])) / 6
+    return _trapz(y, wl), float(moment / HC_EV_NM)
+
+
+def _zero(f: Callable[[float], float], upper: float) -> float:
+    """Bisect a positive-to-negative crossing bracketed by zero and upper."""
+    lower = 0.0
+    for _ in range(56):
+        mid = (lower + upper) / 2
+        if f(mid) > 0:
+            lower = mid
+        else:
+            upper = mid
+    return (lower + upper) / 2
 
 
 def _series_iv(jsc_list: list[float], j0_list: list[float], vt: float, n: int):
-    """Series-connected subcells carry the same current; their voltages add."""
-    jmax = min(jsc_list)
-    t = np.linspace(0.0, 1.0, n)
-    j = jmax * (1.0 - (1.0 - t) ** 3) * (1.0 - 1e-12)  # clustered toward the knee
-    v = np.zeros_like(j)
-    for jsc, j0 in zip(jsc_list, j0_list, strict=True):
-        v += vt * np.log((jsc - j) / j0 + 1.0)
-    return v, j
+    """Sample the first quadrant, including the intercepts and maximum power point."""
+    pairs = list(zip(jsc_list, j0_list, strict=True))
+    jsc = min(jsc_list)
+
+    def voltage(j: float) -> float:
+        return sum(math.log1p((js - j) / dark) for js, dark in pairs)
+
+    def power_slope(j: float) -> float:
+        # d(J V)/dJ in units of thermal voltage, strictly decreasing.
+        return voltage(j) - sum(j / (js - j + dark) for js, dark in pairs)
+
+    voc = voltage(0.0)
+    _positive(voc, "Reduced open-circuit voltage")
+    jmp = _zero(power_slope, jsc) if power_slope(jsc) < 0 else jsc
+    vmp = voltage(jmp)
+    k = n // 2
+    v = np.concatenate((np.linspace(voc, vmp, k, endpoint=False), np.linspace(vmp, 0, n - k)))
+
+    if len(pairs) == 1:
+        j = jsc - j0_list[0] * np.expm1(v)
+    else:
+        # Invert the sum of junction voltages on the entire voltage grid.
+        # The model caps current at the weakest photocurrent. It does not
+        # credit additional current from reverse bias or junction breakdown.
+        low = np.zeros_like(v)
+        high = np.full_like(v, jsc)
+        for _ in range(54):
+            mid = (low + high) / 2
+            series_v = sum(np.log1p((js - mid) / dark) for js, dark in pairs)
+            increase = series_v > v
+            low = np.where(increase, mid, low)
+            high = np.where(increase, high, mid)
+        j = (low + high) / 2
+    j[0], j[k], j[-1] = 0.0, jmp, jsc
+    return vt * v, j
 
 
 def simulate_cell(
@@ -178,54 +264,70 @@ def simulate_cell(
     ``albedo * bifaciality`` is added for bifacial cells, which also emit from both faces.
     """
     gaps = tuple(sorted((float(g) for g in bandgaps), reverse=True))
+    if not gaps or len(set(gaps)) != len(gaps):
+        raise ValueError("Use at least one bandgap and give each junction a distinct bandgap")
+    for gap in gaps:
+        _positive(gap, "Bandgap (eV)")
+    _positive(temp, "Temperature (K)")
+    _positive(concentration, "Concentration (suns)")
+    if not 0 <= albedo <= 1 or not 0 <= bifaciality <= 1:
+        raise ValueError("Albedo and bifaciality must both be between 0 and 1")
+    if not math.isfinite(nonradiative) or nonradiative < 1:
+        raise ValueError("Nonradiative multiplier must be finite and at least 1")
+    if not isinstance(points, (int, np.integer)) or points < 3:
+        raise ValueError("At least 3 integer samples are needed for open circuit, MPP and short circuit")
+
     _, base = spectrum(spectrum_name, dust_tau)
     gain = 1.0 + albedo * bifaciality
     irr = base * concentration * gain
     incident = _trapz(irr, WL)
+    _positive(incident, "Incident irradiance (W/m²)")
     vt = KB * temp / Q
 
     jsc_list: list[float] = []
     j0_rad: list[float] = []
     bands: list[tuple[float, float, float]] = []
-    e_hi = np.inf
+    absorbed = therm = 0.0
+    lo = float(WL[0])
     for i, eg in enumerate(gaps):
-        jsc_list.append(_photocurrent(irr, e_hi, eg))
+        hi = min(HC_EV_NM / eg, float(WL[-1]))
+        energy, js = _band_integrals(irr, lo, hi)
+        if js <= 0:
+            raise ValueError(f"Bandgap {eg:g} eV receives no light in the 280–2500 nm spectrum")
+        absorbed += energy
+        therm += energy - eg * js  # Eg (eV) per charge times current density gives W/m²
+        jsc_list.append(js)
         sides = 2.0 if (bifaciality > 0 and i == len(gaps) - 1) else 1.0
-        j0_rad.append(Q * blackbody_photon_flux_above(eg, temp) * sides)
-        lo = HC_EV_NM / e_hi if np.isfinite(e_hi) else float(WL[0])
-        bands.append((lo, HC_EV_NM / eg, eg))
-        e_hi = eg
+        dark = Q * blackbody_photon_flux_above(eg, temp) * sides
+        _positive(dark * nonradiative, "Dark current at the requested temperature and bandgap")
+        j0_rad.append(dark)
+        bands.append((lo, hi, eg))
+        lo = hi
 
     def solve(nr: float):
-        j0s = [j0 * nr for j0 in j0_rad]
-        v, j = _series_iv(jsc_list, j0s, vt, points)
-        p = v * j
-        k = int(np.argmax(p))
-        voc = float(sum(vt * np.log(js / j0 + 1.0) for js, j0 in zip(jsc_list, j0s, strict=True)))
-        jsc = float(min(jsc_list))
-        pmp = float(p[k])
-        ff = pmp / (voc * jsc) if voc * jsc > 0 else 0.0
-        return v, j, p, float(v[k]), float(j[k]), voc, jsc, ff, pmp / incident, j0s
+        return _series_iv(jsc_list, [j0 * nr for j0 in j0_rad], vt, points)
 
-    v, j, p, vmp, jmp, voc, jsc, ff, eff, j0s = solve(nonradiative)
-    sq_eff = eff if nonradiative == 1.0 else solve(1.0)[8]
+    v, j = solve(nonradiative)
+    p = v * j
+    k = points // 2
+    vmp, jmp = float(v[k]), float(j[k])
+    voc, jsc = float(v[0]), float(j[-1])
+    pmp_w = vmp * jmp
+    if pmp_w > absorbed - therm:
+        raise ValueError("Converted power exceeds the available bandgap energy")
+    ff = pmp_w / (voc * jsc)
+    eff = pmp_w / incident
+    sq_eff = eff
+    if nonradiative != 1.0:
+        rad_v, rad_j = solve(1.0)
+        sq_eff = float(rad_v[k] * rad_j[k] / incident)
 
-    subs = [
-        JunctionResult(eg, js / 10.0, j0 / 10.0, float(vt * np.log(js / j0 + 1.0)))
-        for eg, js, j0 in zip(gaps, jsc_list, j0s, strict=True)
-    ]
+    subs = []
+    for eg, js, dark in zip(gaps, jsc_list, j0_rad, strict=True):
+        j0 = dark * nonradiative
+        subs.append(JunctionResult(eg, js / 10.0, j0 / 10.0, vt * math.log1p(js / j0)))
 
-    e_j = H * C_LIGHT / (WL * 1e-9)
-    e_ev = HC_EV_NM / WL
-    absorbed = therm = 0.0
-    e_hi = np.inf
-    for eg in gaps:
-        mask = (e_ev >= eg) & (e_ev < e_hi)
-        absorbed += _trapz(np.where(mask, irr, 0.0), WL)
-        therm += _trapz(np.where(mask, irr * (1.0 - eg * Q / e_j), 0.0), WL)
-        e_hi = eg
-    transmitted = _trapz(np.where(e_ev < gaps[-1], irr, 0.0), WL)
-    pmp_w = vmp * jmp  # W/m^2
+    transmitted = max(0.0, incident - absorbed)
     losses = {
         "transmitted_below_bandgap": transmitted / incident,
         "thermalization": therm / incident,
