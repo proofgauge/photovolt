@@ -141,3 +141,24 @@ maximization and reproducibility of the CLI export.
 ## License
 
 MIT © 2026 proofgauge
+
+### Checking the Studio preview
+
+Run `photovolt studio` and open the local URL printed by the command.
+The preview, readings and downloads update together. During an update the
+links are unavailable, so a slow response for an earlier slider position
+cannot export the wrong result. Reset the preset to retry after an error.
+On narrow screens, the preview follows the controls.
+
+Run `python -m pytest -q tests/test_studio_page.py` with Node.js on PATH
+to check the JavaScript served by Python as well as input validation.
+
+To check the layout locally, start `photovolt studio` on the loopback address.
+With Node.js, Playwright and Chromium installed, run the command below in a
+second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
+The test checks the actual page at eight widths from 320 to 1280 pixels.
+Playwright is only needed for this test.
+
+```sh
+node tests/check-studio.cjs "$STUDIO_URL"
+```
