@@ -62,6 +62,11 @@ async function main() {
     await page.locator("#resetBtn").click();
     await page.waitForFunction(() => document.querySelector("#dlPng").hasAttribute("href"));
     assert.deepEqual(errors, []);
+    const schemes = await page.locator("select").evaluateAll(fields =>
+      fields.map(field => getComputedStyle(field).colorScheme));
+    assert.ok(schemes.length > 0, "Expected a native menu");
+    assert.ok(schemes.every(s => s.split(" ").includes("dark")),
+      "Use a dark native menu background with the light Studio text");
     console.log("Studio passed at eight widths");
   } finally {
     await browser.close();

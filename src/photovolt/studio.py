@@ -17,6 +17,7 @@ _HTML = r"""<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>photovolt Studio — Solar Cell Detailed-Balance Lab</title>
 <style>
+:root { color-scheme: dark; }
 :root{--bg:#07090e;--panel:#0d1018;--border:#232a3a;--text:#e8ecf4;--muted:#8a94a8;--accent:#ffb040;--cyan:#38d6f0}
 *{box-sizing:border-box}
 body{margin:0;font-family:ui-sans-serif,system-ui,sans-serif;background:var(--bg);color:var(--text);display:flex;min-height:100vh}
