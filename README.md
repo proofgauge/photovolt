@@ -12,7 +12,7 @@ CPU-only solar cell semiconductor physics simulator: AM1.5G / AM0 / Mars-surface
 
 - **Spectra**: Planck 5772 K blackbody scaled to the AM0 solar constant (1366.1 W/m²), a parametric AM1.5G clear-sky spectrum normalised to 1000 W/m² (Rayleigh, aerosol, ozone and H₂O/O₂ bands), and a Mars surface spectrum at 1.524 AU (~590 W/m² clear) reddened and attenuated by dust optical depth τ.
 - **Detailed balance**: radiative recombination from the hemispherical blackbody photon flux above the bandgap, `Jsc`, `Voc`, fill factor, maximum power point `(Vmp, Jmp)`, and an energy-loss breakdown (sub-bandgap transmission, thermalization, junction + fill-factor loss, converted power).
-- **Tandems**: series-connected multi-junction stacks with spectral splitting between sub-cells; the stack current is limited by the weakest sub-cell and sub-cell voltages add. `optimize_tandem` searches bandgaps for current matching.
+- **Tandems**: series-connected multi-junction stacks with spectral splitting between sub-cells; the stack current is limited by the weakest sub-cell and sub-cell voltages add. `optimize_tandem` searches illuminated bandgaps for radiative efficiency at the common current.
 - **Operating conditions**: cell temperature (K), concentration (suns, `Voc` rises as `kT/q·ln C`), bifacial rear-side albedo gain, and a non-radiative recombination multiplier for practical cell estimates alongside the radiative SQ limit.
 - **Dark lab renderer**: spectral irradiance with colour-coded sub-cell absorption bands, thermalization loss and sub-bandgap transmission on top; I-V and P-V curves with a glowing MPPT star below; HUD with efficiency, SQ limit, Voc, Jsc, fill factor, bandgaps and temperature.
 - **Local web studio** with sliders and one-click PNG / JSON export.
@@ -70,6 +70,40 @@ print(f"{pmp:.1f} W/m² at {100 * data['efficiency']:.2f}% efficiency")
 - `power_balance_w_m2` partitions incident power into transmission, thermalization, junction and fill-factor losses, and electrical output. The separate `losses` fields are fractions. The `absorbed` fraction is a subtotal.
 - The legacy `waste_heat_w_m2` field now gives an **upper bound** on heat from absorbed energy. Transmitted light is excluded. Radiative losses are included, so this value alone cannot predict cell temperature.
 
+## Search radiative efficiency
+
+Compare a single junction, a two-junction stack with a fixed bottom gap
+and a stack where both gaps can vary. These examples use the same AM1.5G
+model at 298.15 K and one sun.
+
+```bash
+photovolt optimize --junctions 1
+photovolt optimize --bottom-eg 1.12 --curves --points 401 -o candidate.json
+photovolt optimize --junctions 2
+```
+
+| Constraint | Bandgaps, top first (eV) | Radiative efficiency |
+| --- | --- | ---: |
+| Single junction | 1.1462 | 33.26% |
+| Fixed bottom gap | 1.6743 / 1.1200 | 43.54% |
+| Both gaps free | 1.5517 / 0.9427 | 45.06% |
+
+The command accepts `--spectrum am15g|am0|mars`, `--temp` and
+`--concentration`. For Mars, set `--dust` to the desired optical depth.
+A supplied `--bottom-eg` stays fixed and requires two junctions. The top
+gap must exceed it. The report uses the same units as `analyze`, sets
+`preset` to `null` and records the search in `optimization`. The reported
+efficiency comes from a fresh simulation of the selected gaps. Changing
+`--points` changes the exported curve resolution only.
+
+The search uses the illuminated wavelength range, skipping the extreme UV
+tail if the dark-current ratio would overflow at low temperature. It
+samples gaps at most 0.02 eV apart for a single junction or 0.05 eV apart
+per dimension for a tandem. It then refines each sampled peak by
+golden-section search to a bracket width of 0.000001 eV. Very narrow peaks
+between samples can be missed. This is a numerical comparison of ideal
+junctions. Real material choices need measured spectra and device data.
+
 ## Python API
 
 ```python
@@ -82,7 +116,7 @@ sq = simulate_cell((1.34,))                  # radiative limit
 print(sq.efficiency, sq.voc, sq.ff)
 
 eg, eff = sq_curve("am15g")
-print(optimize_tandem(2, bottom=1.12))      # top ≈ 1.673 eV, efficiency ≈ 0.4354
+print(optimize_tandem(2, bottom=1.12))      # top ≈ 1.6743 eV, efficiency ≈ 0.4354
 ```
 
 ## Model notes
@@ -100,6 +134,9 @@ ruff check .
 ```
 
 `tests/test_numerics.py` checks analytic integrals on a synthetic spectrum, independent thermal photon-flux reference values, diode equations, curve endpoints, power units and CLI validation.
+`tests/test_bandgap_search.py` checks the optimum on a uniform spectrum,
+the order of fixed-bottom tandems, agreement with direct power
+maximization and reproducibility of the CLI export.
 
 ## License
 

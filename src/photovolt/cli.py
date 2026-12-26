@@ -6,7 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
-from .presets import PRESET_KEYS, analysis_json, list_presets, simulate, telemetry
+from .physics import optimize_tandem
+from .presets import PRESET_KEYS, Preset, analysis_json, list_presets, simulate, telemetry
 from .renderer import render_demo_gif, render_frame, render_proof_sheet
 from .studio import run_studio
 
@@ -54,8 +55,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_an = sub.add_parser("analyze", help="Print or export detailed-balance telemetry as JSON")
     _sim_args(p_an)
-    p_an.add_argument("--curves", action="store_true", help="Include full I-V, P-V and spectrum arrays")
-    p_an.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
+    p_opt = sub.add_parser("optimize", help="Search radiative efficiency over illuminated bandgaps")
+    p_opt.add_argument("--junctions", type=int, choices=(1, 2), default=2)
+    p_opt.add_argument("--bottom-eg", type=float, help="Hold the bottom bandgap fixed (eV, tandems)")
+    p_opt.add_argument("--spectrum", choices=("am15g", "am0", "mars"), default="am15g")
+    p_opt.add_argument("--temp", type=float, default=298.15, help="Cell temperature in K")
+    p_opt.add_argument("--concentration", type=float, default=1.0, help="Solar concentration in suns")
+    p_opt.add_argument("--dust", type=float, help="Mars dust optical depth tau")
+    p_opt.add_argument("--points", type=int, default=400, help="I-V samples after the search (minimum 3)")
+    for source in (p_an, p_opt):
+        source.add_argument("--curves", action="store_true", help="Include full I-V, P-V and spectrum arrays")
+        source.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
 
     p_sheet = sub.add_parser("sheet", help="Render the 3x2 proof sheet of all presets")
     p_sheet.add_argument("-o", "--output", default="docs/proof-sheet.png")
@@ -78,6 +88,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
 
+def _search(args: argparse.Namespace) -> Preset:
+    if args.dust is not None and args.spectrum != "mars":
+        raise ValueError("Dust optical depth applies only to the Mars spectrum")
+    dust = 0.5 if args.dust is None else args.dust
+    gaps, _ = optimize_tandem(
+        n=args.junctions, spectrum_name=args.spectrum, temp=args.temp,
+        concentration=args.concentration, bottom=args.bottom_eg, dust_tau=dust,
+    )
+    return Preset(
+        "radiative-search", "Radiative bandgap search", "Ideal junctions", gaps,
+        tuple(f"Ideal junction {i + 1}" for i in range(len(gaps))), args.spectrum,
+        temp=args.temp, concentration=args.concentration, dust_tau=dust,
+    )
+
+
 def _run(args: argparse.Namespace) -> int:
     if args.command == "list":
         for p in list_presets():
@@ -86,6 +111,8 @@ def _run(args: argparse.Namespace) -> int:
         return 0
     if args.command in ("render", "analyze"):
         p, res = simulate(args.preset, **_kw(args))
+    elif args.command == "optimize":
+        p, res = simulate(_search(args), points=args.points)
     if args.command == "render":
         img = render_frame(p, res, args.width, args.height)
         out = Path(args.output)
@@ -93,8 +120,16 @@ def _run(args: argparse.Namespace) -> int:
         img.save(out, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
-    if args.command == "analyze":
+    if args.command in ("analyze", "optimize"):
         data = analysis_json(p, res) if args.curves else telemetry(p, res)
+        if args.command == "optimize":
+            data["preset"] = None
+            data["optimization"] = {
+                "junctions": args.junctions,
+                "fixed_bottom_ev": args.bottom_eg,
+                "objective": "radiative efficiency",
+                "method": "sampled peaks with golden-section refinement",
+            }
         text = json.dumps(data, indent=1, allow_nan=False)
         if args.output and args.output != "-":
             out = Path(args.output)

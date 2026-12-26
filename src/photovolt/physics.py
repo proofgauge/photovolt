@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache, lru_cache
 
 import numpy as np
 
@@ -196,16 +196,43 @@ def _band_integrals(irr: np.ndarray, lo: float, hi: float) -> tuple[float, float
     return _trapz(y, wl), float(moment / HC_EV_NM)
 
 
-def _zero(f: Callable[[float], float], upper: float) -> float:
-    """Bisect a positive-to-negative crossing bracketed by zero and upper."""
-    lower = 0.0
-    for _ in range(56):
-        mid = (lower + upper) / 2
-        if f(mid) > 0:
-            lower = mid
+def _peak_current(pairs: list[tuple[float, float]], jsc: float, voc: float) -> float:
+    """Find the zero of d(J V)/dJ in thermal-voltage units, capped at Jsc."""
+    def slope(j: float) -> float:
+        return sum(math.log1p((js - j) / dark) - j / (js - j + dark) for js, dark in pairs)
+
+    if slope(jsc) >= 0:
+        return jsc
+
+    # The power curve is strictly concave. Maintain a sign bracket so that
+    # a poor Newton step (e.g. a strongly mismatched stack) can use bisection.
+    lo, hi = 0.0, jsc
+    j = jsc * ((voc + 1.0) / (voc + 2.0))
+    for _ in range(12):
+        derivative = slope(j)
+        if derivative > 0:
+            lo = j
         else:
-            upper = mid
-    return (lower + upper) / 2
+            hi = j
+        curvature = 0.0
+        for js, dark in pairs:
+            residual = js - j + dark
+            curvature += (2.0 + j / residual) / residual
+        if not 0 < curvature < math.inf:
+            break
+        step = derivative / curvature
+        if abs(step) <= math.ulp(j):
+            return j
+        j += step
+        if not lo < j < hi:
+            break
+    for _ in range(56):
+        mid = (lo + hi) / 2
+        if slope(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
 
 
 def _series_iv(jsc_list: list[float], j0_list: list[float], vt: float, n: int):
@@ -216,14 +243,14 @@ def _series_iv(jsc_list: list[float], j0_list: list[float], vt: float, n: int):
     def voltage(j: float) -> float:
         return sum(math.log1p((js - j) / dark) for js, dark in pairs)
 
-    def power_slope(j: float) -> float:
-        # d(J V)/dJ in units of thermal voltage, strictly decreasing.
-        return voltage(j) - sum(j / (js - j + dark) for js, dark in pairs)
-
     voc = voltage(0.0)
     _positive(voc, "Reduced open-circuit voltage")
-    jmp = _zero(power_slope, jsc) if power_slope(jsc) < 0 else jsc
+    jmp = _peak_current(pairs, jsc, voc)
     vmp = voltage(jmp)
+    if n == 3:
+        # Searches only need the two intercepts and the peak. There is no
+        # interior IV sample to invert at this resolution.
+        return vt * np.array([voc, vmp, 0.0]), np.array([0.0, jmp, jsc])
     k = n // 2
     v = np.concatenate((np.linspace(voc, vmp, k, endpoint=False), np.linspace(vmp, 0, n - k)))
 
@@ -304,10 +331,10 @@ def simulate_cell(
         bands.append((lo, hi, eg))
         lo = hi
 
-    def solve(nr: float):
-        return _series_iv(jsc_list, [j0 * nr for j0 in j0_rad], vt, points)
+    def solve(nr: float, count: int):
+        return _series_iv(jsc_list, [j0 * nr for j0 in j0_rad], vt, count)
 
-    v, j = solve(nonradiative)
+    v, j = solve(nonradiative, points)
     p = v * j
     k = points // 2
     vmp, jmp = float(v[k]), float(j[k])
@@ -319,8 +346,8 @@ def simulate_cell(
     eff = pmp_w / incident
     sq_eff = eff
     if nonradiative != 1.0:
-        rad_v, rad_j = solve(1.0)
-        sq_eff = float(rad_v[k] * rad_j[k] / incident)
+        rad_v, rad_j = solve(1.0, 3)
+        sq_eff = float(rad_v[1] * rad_j[1] / incident)
 
     subs = []
     for eg, js, dark in zip(gaps, jsc_list, j0_rad, strict=True):
@@ -367,8 +394,38 @@ def sq_curve(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Single-junction detailed-balance efficiency versus bandgap."""
     egs = np.linspace(0.5, 2.6, 85) if egs is None else np.asarray(egs, dtype=float)
-    effs = [simulate_cell((eg,), spectrum_name, temp, concentration, dust_tau, points=200).efficiency for eg in egs]
+    effs = [simulate_cell((eg,), spectrum_name, temp, concentration, dust_tau, points=3).efficiency for eg in egs]
     return egs, np.array(effs)
+
+
+def _best_peak(
+    score: Callable[[float], float], lower: float, upper: float, spacing: float,
+) -> tuple[float, float]:
+    """Bracket sampled peaks, then refine each bracket by golden-section search."""
+    grid = np.linspace(lower, upper, max(8, math.ceil((upper - lower) / spacing)) + 1)
+    values = [score(float(x)) for x in grid]
+    best = int(np.argmax(values))
+    x_best, peak = float(grid[best]), values[best]
+    ratio = (math.sqrt(5) - 1) / 2
+    for i, value in enumerate(values):
+        left, right = max(i - 1, 0), min(i + 1, len(grid) - 1)
+        if value <= 0 or value < max(values[left], values[right]):
+            continue
+        a, b = float(grid[left]), float(grid[right])
+        c, d = b - ratio * (b - a), a + ratio * (b - a)
+        fc, fd = score(c), score(d)
+        while b - a > 1e-6:
+            if fc < fd:
+                a, c, fc = c, d, fd
+                d = a + ratio * (b - a)
+                fd = score(d)
+            else:
+                b, d, fd = d, c, fc
+                c = b - ratio * (b - a)
+                fc = score(c)
+        if max(fc, fd) > peak:
+            x_best, peak = (c, fc) if fc > fd else (d, fd)
+    return x_best, peak
 
 
 def optimize_tandem(
@@ -379,32 +436,106 @@ def optimize_tandem(
     bottom: float | None = None,
     dust_tau: float = 0.5,
 ) -> tuple[tuple[float, ...], float]:
-    """Grid search (coarse then fine) of bandgaps maximising 1- or 2-junction efficiency."""
+    """Search illuminated bandgaps for the best sampled radiative efficiency.
+
+    Each candidate has a strict top-to-bottom ordering. A supplied bottom
+    gap stays fixed. Refine the sampled peaks in each dimension separately,
+    since absorption bands can give the objective several local maxima.
+    """
     if n not in (1, 2):
         raise ValueError("optimize_tandem supports n = 1 or 2")
+    if bottom is not None:
+        if n != 2:
+            raise ValueError("A fixed bottom bandgap requires two junctions")
+        bottom = float(bottom)
+        _positive(bottom, "Bottom bandgap (eV)")
 
-    def eff(gaps: tuple[float, ...]) -> float:
-        return simulate_cell(gaps, spectrum_name, temp, concentration, dust_tau, points=150).efficiency
+    _positive(temp, "Temperature (K)")
+    _positive(concentration, "Concentration (suns)")
+    # The first and last illuminated intervals include the adjacent zero
+    # samples of the piecewise-linear input. A threshold at the short-wave
+    # edge absorbs no light. A threshold at the long-wave edge absorbs all.
+    wl, irr = spectrum(spectrum_name, dust_tau)
+    lit = np.flatnonzero(irr > 0)
+    if not len(lit):
+        raise ValueError("The spectrum contains no light")
+    lower = HC_EV_NM / float(wl[min(lit[-1] + 1, len(wl) - 1)])
+    upper = HC_EV_NM / float(wl[max(0, lit[0] - 1)])
+    if bottom is not None and bottom >= upper:
+        raise ValueError("Bottom bandgap leaves no illuminated top junction")
 
-    best: tuple[float, ...] = ()
-    best_eff = -1.0
+    irr = irr * concentration
+    incident = _trapz(irr, wl)
+    _positive(incident, "Incident irradiance (W/m²)")
+    vt = KB * temp / Q
+
+    # Very cold inputs can make the dark current in the far UV too small
+    # for a finite photocurrent / dark-current ratio. Bound that tail only.
+    _, total_current = _band_integrals(irr, float(wl[0]), float(wl[-1]))
+
+    def representable(gap: float) -> bool:
+        dark = Q * blackbody_photon_flux_above(gap, temp)
+        return dark > 0 and math.isfinite(total_current / dark)
+
+    if not representable(upper):
+        lo, hi = lower, upper
+        if not representable(lo):
+            raise ValueError("Dark current outside numerical range at this temperature")
+        for _ in range(54):
+            mid = (lo + hi) / 2
+            if representable(mid):
+                lo = mid
+            else:
+                hi = mid
+        upper = lo
+        if bottom is not None and bottom >= upper:
+            raise ValueError("Bottom bandgap outside numerical range at this temperature")
+
+    @cache
+    def layer(gap: float) -> tuple[float, float]:
+        _, current = _band_integrals(irr, float(wl[0]), HC_EV_NM / gap)
+        dark = Q * blackbody_photon_flux_above(gap, temp)
+        _positive(dark, "Dark current at the requested temperature and bandgap")
+        return current, dark
+
+    def score(top: float, base: float | None = None) -> float:
+        if top >= upper or (base is not None and top <= max(lower, base)):
+            return 0.0
+        js, dark = layer(top)
+        currents, darks = [js], [dark]
+        if base is not None:
+            total, dark_bottom = layer(base)
+            bottom_current = total - js
+            if bottom_current <= 0:
+                return 0.0
+            currents.append(bottom_current)
+            darks.append(dark_bottom)
+        v, j = _series_iv(currents, darks, vt, 3)
+        return float(v[1] * j[1] / incident)
+
+    def result(gaps: tuple[float, ...]) -> tuple[tuple[float, ...], float]:
+        # Re-evaluate the winner by integrating each band directly. This
+        # also applies the public solver's full energy balance checks.
+        cell = simulate_cell(gaps, spectrum_name, temp, concentration, dust_tau, points=3)
+        return gaps, cell.efficiency
+
     if n == 1:
-        coarse = [(float(e),) for e in np.linspace(0.7, 2.2, 76)]
-    else:
-        bots = [bottom] if bottom is not None else list(np.linspace(0.7, 1.6, 19))
-        coarse = [(float(t), float(b)) for b in bots for t in np.linspace(b + 0.2, 2.6, 25)]
-    for g in coarse:
-        e = eff(g)
-        if e > best_eff:
-            best_eff, best = e, g
-    if n == 1:
-        fine = [(float(e),) for e in np.linspace(best[0] - 0.02, best[0] + 0.02, 9)]
-    else:
-        t0, b0 = best
-        bs = [b0] if bottom is not None else list(np.linspace(b0 - 0.05, b0 + 0.05, 11))
-        fine = [(float(t), float(b)) for t in np.linspace(t0 - 0.05, t0 + 0.05, 11) for b in bs]
-    for g in fine:
-        e = eff(g)
-        if e > best_eff:
-            best_eff, best = e, g
-    return best, best_eff
+        gap, _ = _best_peak(score, lower, upper, 0.02)
+        return result((gap,))
+
+    @cache
+    def best_top(b: float) -> tuple[float, float]:
+        start = max(b, lower)
+        if start >= upper:
+            return upper, 0.0
+        return _best_peak(
+            lambda t: score(t, b),
+            start, upper, 0.05,
+        )
+
+    if bottom is None:
+        bottom, _ = _best_peak(lambda b: best_top(b)[1], lower, upper, 0.05)
+    top, value = best_top(bottom)
+    if not bottom < top < upper or value <= 0:
+        raise ValueError("No illuminated tandem within the available bandgaps")
+    return result((top, bottom))
