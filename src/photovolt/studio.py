@@ -28,6 +28,7 @@ label{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--mute
 select,input[type=range]{width:100%;background:#090c13;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:7px}
 input[type=range]{padding:0;accent-color:var(--accent)}
 .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.btns button { grid-column: 1 / -1; }
 button,a.dl{background:#161c2a;color:var(--text);border:1px solid #34405a;border-radius:6px;padding:9px;font-size:12px;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
 a.dl.primary{background:#d98a1f;border-color:var(--accent);color:#120a02}
 .stats{font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);background:#090c13;border:1px solid var(--border);border-radius:6px;padding:10px;line-height:1.6;white-space:pre-line}
@@ -47,20 +48,19 @@ a[aria-disabled="true"] { opacity: .5; cursor: wait; }
   input[type=range] { min-height: 32px; }
   .row { gap: 6px; flex-wrap: wrap; }
   .btns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .btns button { grid-column: 1 / -1; }
-  .btns > span:empty { display: none; }
 }
 </style></head><body>
 <aside>
 <div><h1>PHOTOVOLT STUDIO</h1><div class="sub">Shockley-Queisser · Tandem Matching · I-V / P-V · MIT</div></div>
 <label>Preset<select id="preset">__OPTIONS__</select></label>
-<label><span class="row"><span>Top Bandgap</span><span id="v_top">preset</span></span><input id="top" type="range" min="0.6" max="2.6" step="0.01" value="1.4"/></label>
-<label><span class="row"><span>Bottom Bandgap</span><span id="v_bottom">preset</span></span><input id="bottom" type="range" min="0.4" max="2.0" step="0.01" value="1.12"/></label>
-<label><span class="row"><span>Cell Temperature</span><span id="v_temp">preset</span></span><input id="temp" type="range" min="200" max="400" step="1" value="298"/></label>
-<label><span class="row"><span>Concentration</span><span id="v_conc">preset</span></span><input id="conc" type="range" min="0" max="3" step="0.01" value="0"/></label>
-<label><span class="row"><span>Dust &tau; / Rear Albedo</span><span id="v_env">preset</span></span><input id="env" type="range" min="0" max="1" step="0.01" value="0.3"/></label>
+<label><span class="row"><span>Top Bandgap</span><span id="v_top"></span></span><input id="top" type="range" min="0.6" max="2.6" step="0.01"/></label>
+<label><span class="row"><span>Bottom Bandgap</span><span id="v_bottom"></span></span><input id="bottom" type="range" min="0.4" max="2.0" step="0.01"/></label>
+<label><span class="row"><span>Cell Temperature</span><span id="v_temp"></span></span><input id="temp" type="range" min="200" max="400" step="0.05"/></label>
+<label><span class="row"><span>Concentration</span><span id="v_conc"></span></span><input id="conc" type="range" min="0" max="3" step="0.01"/></label>
+<label><span class="row"><span id="envLabel"></span><span id="v_env"></span></span><input id="env" type="range" min="0" max="1" step="0.01"/></label>
 <div class="btns">
-<button id="resetBtn" type="button">Reset to Preset</button><span></span>
+<button id="resetBtn" type="button">Reset to Preset</button>
+<button id="retryBtn" type="button" hidden>Retry preview</button>
 <a id="dlPng" class="dl primary" href="#">Export PNG</a><a id="dlJson" class="dl" href="#">Export JSON</a>
 </div>
 <div class="stats" id="stats" role="status" aria-live="polite">Loading telemetry...</div>
@@ -69,17 +69,29 @@ a[aria-disabled="true"] { opacity: .5; cursor: wait; }
 <script>
 const ids=["preset","top","bottom","temp","conc","env"];
 const el=Object.fromEntries(ids.map(k=>[k,document.getElementById(k)]));
-let touched={top:false,bottom:false,temp:false,conc:false,env:false};
-function conc(){return Math.pow(10,Number(el.conc.value));}
-function q(){const p=new URLSearchParams({preset:el.preset.value});
- for(const k of ["top","bottom","temp"]) if(touched[k]&&!el[k].disabled) p.set(k,el[k].value);
- if(touched.conc) p.set("conc",conc().toFixed(3));
- if(touched.env) p.set("env",el.env.value);
- return p.toString();}
+const defaults = () => el.preset.selectedOptions[0].dataset;
+const logPosition = () => Number(Math.log10(Number(defaults().conc)).toFixed(2));
+function conc() {
+  // The exact 500-sun preset lies between ticks on the logarithmic scale.
+  const position = Number(el.conc.value);
+  return position === logPosition() ? Number(defaults().conc) : Number((10 ** position).toFixed(3));
+}
+function q() {
+  const p = new URLSearchParams({preset: el.preset.value});
+  const base = defaults();
+  for (const key of ["top", "bottom", "temp", "env"]) {
+    if (!el[key].disabled && Number(el[key].value) !== Number(base[key])) {
+      p.set(key === "env" && base.spectrum === "mars" ? "dust" : key, el[key].value);
+    }
+  }
+  if (conc() !== Number(base.conc)) p.set("conc", conc());
+  return p.toString();
+}
 const stats = document.getElementById("stats");
 const preview = document.getElementById("preview");
 const png = document.getElementById("dlPng");
 const jsonLink = document.getElementById("dlJson");
+const retry = document.getElementById("retryBtn");
 let revision = 0;
 let timer;
 let pending;
@@ -87,6 +99,7 @@ let pending;
 function showResults(d) {
   stats.textContent=
     "PRESET: "+d.preset+"\nSPECTRUM: "+d.spectrum+"  "+d.incident_irradiance_w_m2.toFixed(0)+" W/m2\nBANDGAPS: "+d.bandgaps_ev.map(x=>x.toFixed(2)).join(" / ")+" eV"+
+    (d.bifaciality > 0 ? "\nBIFACIALITY: "+d.bifaciality.toFixed(2)+"  REAR GAIN: "+(100*d.rear_gain).toFixed(1)+"%" : "")+
     "\nEFFICIENCY: "+(d.efficiency*100).toFixed(2)+"%\nSQ LIMIT: "+(d.sq_efficiency*100).toFixed(2)+"%\nVoc: "+d.voc_v.toFixed(3)+" V\nJsc: "+d.jsc_ma_cm2.toFixed(2)+
     " mA/cm2\nFILL FACTOR: "+(d.fill_factor*100).toFixed(1)+"%\nSUBCELL Jsc: "+d.subcell_jsc_ma_cm2.map(x=>x.toFixed(2)).join(" / ")+
     "\nMISMATCH: "+(d.current_mismatch*100).toFixed(1)+"%\nTHERMALIZATION LOSS: "+(d.losses.thermalization*100).toFixed(1)+"%\nTRANSMISSION LOSS: "+(d.losses.transmitted_below_bandgap*100).toFixed(1)+"%";
@@ -113,6 +126,7 @@ async function loadResult(query, version) {
   } catch (error) {
     if (version === revision) {
       stats.textContent = "Preview unavailable. " + error.message;
+      retry.hidden = false;
     }
   } finally {
     if (version === revision) {
@@ -122,13 +136,17 @@ async function loadResult(query, version) {
   }
 }
 
-function refresh(){
- el.bottom.disabled=el.preset.selectedOptions[0].dataset.junctions==="1";
- document.getElementById("v_top").textContent=touched.top?Number(el.top.value).toFixed(2)+" eV":"preset";
- document.getElementById("v_bottom").textContent=el.bottom.disabled?"single junction":touched.bottom?Number(el.bottom.value).toFixed(2)+" eV":"preset";
- document.getElementById("v_temp").textContent=touched.temp?el.temp.value+" K":"preset";
- document.getElementById("v_conc").textContent=touched.conc?conc().toFixed(conc()<10?2:0)+" suns":"preset";
- document.getElementById("v_env").textContent=touched.env?Number(el.env.value).toFixed(2):"preset";
+function readout(key, text) {
+  document.getElementById("v_" + key).textContent = text;
+  el[key].setAttribute("aria-valuetext", text);
+}
+function refresh() {
+  readout("top", Number(el.top.value).toFixed(2)+" eV");
+  readout("bottom", el.bottom.disabled ? "single junction" : Number(el.bottom.value).toFixed(2)+" eV");
+  readout("temp", Number(el.temp.value).toFixed(2)+" K");
+  readout("conc", conc()+" suns");
+  readout("env", Number(el.env.value).toFixed(2));
+  retry.hidden = true;
   const version = ++revision;
   clearTimeout(timer);
   if (pending) pending.abort();
@@ -143,30 +161,30 @@ function refresh(){
 }
 
 function resetControls() {
-  for (const key in touched) {
-    touched[key] = false;
-    el[key].value = el[key].defaultValue;
-  }
+  const base = defaults();
+  const mars = base.spectrum === "mars";
+  el.bottom.disabled = base.junctions === "1";
+  document.getElementById("envLabel").textContent = mars ? "Mars dust τ" : "Rear albedo";
+  el.env.max = mars ? "3" : "1";
+  for (const key of ["top", "bottom", "temp", "env"]) el[key].value = base[key];
+  el.conc.value = logPosition();
   refresh();
 }
 for (const key of ids) {
-  el[key].addEventListener("input", () => {
-    if (key === "preset") {
-      resetControls();
-    } else {
-      touched[key] = true;
-      refresh();
-    }
-  });
+  el[key].addEventListener("input", key === "preset" ? resetControls : refresh);
 }
 document.getElementById("resetBtn").onclick = resetControls;
-refresh();
+retry.onclick = refresh;
+resetControls();
 </script></body></html>"""
 
 
 def studio_html() -> str:
     options = "\n".join(
-        f'<option value="{p.key}" data-junctions="{len(p.bandgaps)}">{p.title}</option>'
+        f'<option value="{p.key}" data-junctions="{len(p.bandgaps)}" data-spectrum="{p.spectrum}" '
+        f'data-top="{p.bandgaps[0]}" data-bottom="{p.bandgaps[-1]}" data-temp="{p.temp}" '
+        f'data-conc="{p.concentration}" data-env="{p.dust_tau if p.spectrum == "mars" else p.albedo}">'
+        f'{p.title}</option>'
         for p in PRESET_LIST
     )
     return _HTML.replace("__OPTIONS__", options)
@@ -174,7 +192,7 @@ def studio_html() -> str:
 
 def parse_params(query: dict[str, list[str]]) -> dict:
     preset = query.get("preset", ["silicon-perc"])[0]
-    get_preset(preset)
+    scenario = get_preset(preset)
 
     def f(name: str) -> float | None:
         if name not in query or query[name][0] == "":
@@ -188,7 +206,7 @@ def parse_params(query: dict[str, list[str]]) -> dict:
         return None if v is None else min(max(v, lo), hi)
 
     env = clamp(f("env"), 0.0, 1.0)
-    return {
+    params = {
         "preset": preset,
         "top_eg": clamp(f("top"), 0.4, 3.0),
         "bottom_eg": clamp(f("bottom"), 0.3, 2.5),
@@ -196,6 +214,14 @@ def parse_params(query: dict[str, list[str]]) -> dict:
         "concentration": clamp(f("conc"), 0.1, 1000.0),
         "env": env,
     }
+    dust = f("dust")
+    if dust is not None:
+        if scenario.spectrum != "mars" or not 0 <= dust <= 3:
+            raise ValueError("Studio dust requires the Mars spectrum and an optical depth from 0 to 3")
+        if env is not None:
+            raise ValueError("Choose dust or normalized env, not both")
+        params["dust_tau"] = dust
+    return params
 
 
 def _simulate(params: dict):
@@ -205,13 +231,14 @@ def _simulate(params: dict):
         "bottom_eg": params["bottom_eg"],
         "temp": params["temp"],
         "concentration": params["concentration"],
+        "dust_tau": params.get("dust_tau"),
     }
     if params["env"] is not None:
         if preset.spectrum == "mars":
             kw["dust_tau"] = params["env"] * 3.0
         else:
             kw["albedo"] = params["env"]
-            if preset.bifaciality <= 0:
+            if params["env"] > 0 and preset.bifaciality <= 0:
                 kw["bifaciality"] = 0.7
     return simulate(preset, **kw)
 

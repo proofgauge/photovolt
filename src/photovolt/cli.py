@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from ._output import staged_output
 from .physics import optimize_tandem
 from .presets import PRESET_KEYS, Preset, analysis_json, list_presets, simulate, telemetry
 from .renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -114,10 +115,9 @@ def _run(args: argparse.Namespace) -> int:
     elif args.command == "optimize":
         p, res = simulate(_search(args), points=args.points)
     if args.command == "render":
-        img = render_frame(p, res, args.width, args.height)
         out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        with staged_output(out, ".png") as staged:
+            render_frame(p, res, args.width, args.height).save(staged, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
     if args.command in ("analyze", "optimize"):
@@ -133,8 +133,8 @@ def _run(args: argparse.Namespace) -> int:
         text = json.dumps(data, indent=1, allow_nan=False)
         if args.output and args.output != "-":
             out = Path(args.output)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(text, encoding="utf-8")
+            with staged_output(out, ".json") as staged:
+                staged.write_text(text, encoding="utf-8")
             print(f"Exported analysis JSON: {out}")
         else:
             print(text)

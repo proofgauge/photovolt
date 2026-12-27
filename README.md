@@ -46,6 +46,40 @@ photovolt studio --port 8765
 
 Each junction must receive light within the model's spectral range. Preset bandgaps must decrease from the top material to the bottom. A single junction has no bottom override. For rear illumination, choose positive albedo and bifaciality values up to 1. The bifacial preset already supplies both. Invalid conditions exit with status 2 before export.
 
+## Match Studio to a chart or data file
+
+Select **Concentrator CPV 500x**. Studio starts at 1.88 / 1.42 / 0.67 eV,
+338.15 K and exactly 500 suns. One step to the right on the logarithmic
+concentration slider gives 512.861 suns. Stepping back restores 500 suns.
+Use these commands to reproduce that first step and a Mars dust experiment.
+
+```bash
+photovolt render --preset concentrator-cpv --concentration 512.861 -o cpv-step.png
+photovolt analyze --preset martian-dust-array --dust 0.51 --curves -o mars.json
+photovolt analyze --preset silicon-perc --albedo 0.30 --bifaciality 0.70
+```
+
+The Mars slider shows optical depth τ directly, from 0 to 3. Increasing
+τ from 0.50 to 0.51 reduces modeled irradiance from about 404.25 to
+401.57 W/m². Local API requests accept `dust=0.51`. Older Mars URLs using
+`env` still map 0–1 to τ of 0–3. Supply only one of the two parameters.
+
+For other spectra the slider controls rear albedo. A positive setting on
+a single-sided preset assumes 0.70 bifaciality in Studio. The readings
+show that assumption and the resulting rear gain. Returning to zero
+restores the original cell. The bifacial preset keeps its two-sided
+response at zero albedo.
+
+Use `.png` for charts and sheets, `.gif` for the demo and `.json` for
+data. Plain filenames without an extension also work. A mismatched
+extension, symbolic link or multiply linked file is rejected. Exports
+replace regular files only after a successful write in the same directory.
+The writer checks for changes to the destination before replacing it and
+keeps existing permission bits. Use a separate path for each writer.
+The final check and replacement are separate operations.
+For readable labels, use at least 960 × 600 pixels. Smaller thumbnails
+use a scaled chart and canvases wider than 16:9 add side margins.
+
 ## Reproduce the power balance
 
 Run the `cpv.json` example above. The 500-sun preset delivers about **23.984 W/cm²** at maximum power for 500,000 W/m² of incident irradiance, giving **47.97%** efficiency in this model. The JSON uses mA/cm² for current density and mW/cm² for power density. Multiplying either by 10 converts it to A/m² or W/m² respectively.
@@ -147,18 +181,24 @@ MIT © 2026 proofgauge
 Run `photovolt studio` and open the local URL printed by the command.
 The preview, readings and downloads update together. During an update the
 links are unavailable, so a slow response for an earlier slider position
-cannot export the wrong result. Reset the preset to retry after an error.
+cannot export the wrong result. **Retry preview** keeps the current
+conditions after an error. **Reset to Preset** restores all original values.
 On narrow screens, the preview follows the controls.
 
-Run `python -m pytest -q tests/test_studio_page.py` with Node.js on PATH
-to check the JavaScript served by Python as well as input validation.
+Run `python -m pytest -q tests/test_studio_page.py tests/test_studio_conditions.py`
+with Node.js on PATH to check the served script, preset controls,
+CLI agreement and export safety.
 
 To check the layout locally, start `photovolt studio` on the loopback address.
-With Node.js, Playwright and Chromium installed, run the command below in a
-second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
-The test checks the actual page at eight widths from 320 to 1280 pixels.
+With Node.js, Playwright and the chosen browser installed, set `STUDIO_URL`
+to the local URL printed by Studio. Run a command below in a second terminal.
+The test checks eight widths from 320 to 1280 pixels, retries a failed request,
+verifies the JSON downloads and compares the PNG file with the preview bytes.
+Chromium is the default. Set `CHROMIUM_PATH` to use a local Chromium executable.
 Playwright is only needed for this test.
 
 ```sh
 node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=webkit node tests/check-studio.cjs "$STUDIO_URL"
+STUDIO_BROWSER=firefox node tests/check-studio.cjs "$STUDIO_URL"
 ```

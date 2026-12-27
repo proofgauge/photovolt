@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from ._output import staged_output
 from .physics import HC_EV_NM, CellResult, spectrum, sq_curve
 from .presets import PRESET_LIST, Preset, simulate, telemetry
 
@@ -108,6 +109,15 @@ def render_frame(
     banner: str | None = None,
     sq_inset: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Image.Image:
+    if width <= 0 or height <= 0:
+        raise ValueError("Chart dimensions must be positive")
+    if width < 480 or 16 * height < 9 * width:
+        # At smaller sizes the minimum font size pushes labels into one another.
+        # Fit a complete chart onto the requested canvas, including wide banners.
+        draw_w = max(480, min(width, 16 * height // 9))
+        draw_h = max((9 * draw_w + 15) // 16, min(draw_w, round(draw_w * height / width)))
+        chart = render_frame(p, res, draw_w, draw_h, banner, sq_inset)
+        return ImageOps.pad(chart, (width, height), method=Image.Resampling.LANCZOS, color=BG)
     s = width / 960.0
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img, "RGBA")
@@ -123,11 +133,11 @@ def render_frame(
     bw = d.textlength(brand, font=_mono(fs(12)))
     d.text((width - bw - int(18 * s), int(12 * s)), brand, fill=AMBER, font=_mono(fs(12)))
     spec_lbl = SPECTRUM_LABEL.get(p.spectrum, p.spectrum)
-    cond = f"{spec_lbl} · {p.concentration:g}x · {p.temp:.0f} K"
+    cond = f"{spec_lbl} · {p.concentration:g}x · {p.temp:g} K"
     if p.spectrum == "mars":
         cond += f" · dust tau {p.dust_tau:g}"
     if res.gain > 1.0:
-        cond += f" · rear +{(res.gain - 1.0) * 100:.0f}%"
+        cond += f" · rear +{(res.gain - 1.0) * 100:g}%"
     cw = d.textlength(cond, font=_mono(fs(12)))
     d.text((width - cw - int(18 * s), int(31 * s)), cond, fill=CYAN, font=_mono(fs(12)))
 
@@ -136,7 +146,8 @@ def render_frame(
     hud_top = height - hud_h
     d.rectangle([0, hud_top, width, height], fill=(10, 13, 20))
     d.line([(0, hud_top), (width, hud_top)], fill=(40, 46, 64), width=1)
-    gaps = " / ".join(f"{g:.2f}" for g in res.bandgaps)
+    separator = "/" if len(res.bandgaps) > 2 else " / "
+    gaps = separator.join(f"{g:.2f}" for g in res.bandgaps)
     jscale, junit = (1e-3, "A/cm²") if res.jsc >= 1000 else (1.0, "mA/cm²")
     cells = [
         ("EFFICIENCY", f"{res.efficiency * 100:.2f}%", AMBER),
@@ -145,7 +156,7 @@ def render_frame(
         (f"Jsc {junit}", f"{res.jsc * jscale:.2f}", TEXT),
         ("FILL FACTOR", f"{res.ff * 100:.1f}%", TEXT),
         ("BANDGAP eV", gaps, CYAN),
-        ("TEMP", f"{p.temp:.0f} K", TEXT),
+        ("TEMP", f"{p.temp:g} K", TEXT),
     ]
     n = len(cells)
     cw_ = width / n
@@ -394,6 +405,13 @@ def render_preset(key: str, width: int = 960, height: int = 600, **overrides) ->
 
 
 def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
+    out = Path(output)
+    with staged_output(out, ".png") as staged:
+        _proof_sheet().save(staged, format="PNG")
+    return out
+
+
+def _proof_sheet() -> Image.Image:
     tw, th = 800, 500
     cols, rows = 3, 2
     pad, header = 18, 76
@@ -413,10 +431,7 @@ def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
         y = header + pad + r * (th + pad)
         sheet.paste(tile, (x, y))
         ImageDraw.Draw(sheet).rectangle([x, y, x + tw - 1, y + th - 1], outline=(44, 52, 72), width=1)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out, format="PNG")
-    return out
+    return sheet
 
 
 def demo_frames(n_single: int = 30, n_tandem: int = 30) -> list[Image.Image]:
@@ -445,11 +460,11 @@ def demo_frames(n_single: int = 30, n_tandem: int = 30) -> list[Image.Image]:
 
 
 def render_demo_gif(output: str | Path = "docs/demo.gif") -> Path:
-    imgs = demo_frames()
-    pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pal[0].save(out, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=True)
+    with staged_output(out, ".gif") as staged:
+        imgs = demo_frames()
+        pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
+        pal[0].save(staged, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=True)
     return out
 
 
