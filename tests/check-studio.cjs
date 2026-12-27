@@ -3,6 +3,8 @@ const assert = require("node:assert/strict");
 const { chromium, firefox, webkit } = require("playwright");
 
 async function exportFile(page, selector, filename) {
+  const editor = page.url();
+  assert.equal(await page.locator(selector).getAttribute("download"), filename);
   const [download] = await Promise.all([
     page.waitForEvent("download"),
     page.locator(selector).click()
@@ -11,6 +13,7 @@ async function exportFile(page, selector, filename) {
   const stream = await download.createReadStream();
   const chunks = [];
   for await (const chunk of stream) chunks.push(chunk);
+  assert.equal(page.url(), editor, "Export navigated away from the editor");
   return Buffer.concat(chunks);
 }
 
@@ -73,7 +76,7 @@ async function main() {
       }
       assertPending();
       function assertPending() {
-        if (document.querySelector("#dlJson").hasAttribute("href")) throw Error("Stale download");
+        if (document.querySelector(".dl[href], .dl[download]")) throw Error("Stale download");
       }
     });
     await ready();
@@ -86,6 +89,7 @@ async function main() {
     await page.getByText("Preview unavailable.", {exact:false}).waitFor();
     assert.equal(await download.getAttribute("href"), null);
     assert.equal(await page.locator("#dlPng").getAttribute("href"), null);
+    assert.equal(await page.locator(".dl[download]").count(), 0);
     await page.locator("#retryBtn").click();
     await ready();
     assert.equal(new URL(await download.getAttribute("href"), root).searchParams.get("top"), "1.13");

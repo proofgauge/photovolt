@@ -18,7 +18,7 @@ def _analysis(query):
     return analysis_json(*studio._simulate(studio.parse_params(parse_qs(query))))
 
 
-def test_slider_start_and_round_trip():
+def _run_studio(checks):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is required to exercise the Studio controls")
@@ -32,7 +32,8 @@ def test_slider_start_and_round_trip():
 const assert = require("node:assert/strict");
 const fields = {};
 const document = {getElementById(id) {
-  return fields[id] ??= {setAttribute(){}, removeAttribute(){}, addEventListener(){}};
+  return fields[id] ??= {setAttribute(key, value) { this[key] = value; },
+                         removeAttribute(key) { delete this[key]; }, addEventListener(){}};
 }};
 function setTimeout() {} // inspect requests before the debounced fetch
 function choose(key) {
@@ -42,6 +43,11 @@ function choose(key) {
 }
 choose("concentrator-cpv");
 """
+    js = "const options = " + json.dumps(options) + ";\n" + mock + script + checks
+    subprocess.run([node, "-"], input=js.encode(), check=True)
+
+
+def test_slider_start_and_round_trip():
     checks = """
 assert.equal(fields.v_top.textContent, "1.88 eV");
 assert.equal(fields.v_bottom.textContent, "0.67 eV");
@@ -63,8 +69,36 @@ resetControls();
 assert.equal(el.bottom.disabled, true);
 assert.equal(q(), "preset=silicon-perc");
 """
-    js = "const options = " + json.dumps(options) + ";\n" + mock + script + checks
-    subprocess.run([node, "-"], input=js.encode(), check=True)
+    _run_studio(checks)
+
+
+def test_download_names_follow_the_last_rendered_preset():
+    checks = """
+class Image { async decode() {} }
+async function fetch() { return {ok: true, json: async () => ({})}; }
+showResults = () => {};
+async function check() {
+  await loadResult(q(), revision);
+  assert.equal(png.download, "concentrator-cpv.png");
+  assert.equal(jsonLink.download, "concentrator-cpv-analysis.json");
+  const stale = loadResult(q(), revision);
+  choose("martian-dust-array");
+  resetControls();
+  await stale;
+  for (const link of [png, jsonLink]) {
+    assert.equal(link.href, undefined);
+    assert.equal(link.download, undefined);
+    assert.equal(link["aria-disabled"], "true");
+  }
+  await loadResult(q(), revision);
+  assert.equal(png.download, "martian-dust-array.png");
+  assert.equal(jsonLink.download, "martian-dust-array-analysis.json");
+  assert.equal(jsonLink.href, "/api/analysis.json?preset=martian-dust-array");
+  assert.equal(png["aria-disabled"], undefined);
+}
+check().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    _run_studio(checks)
 
 
 def test_mars_export_matches_cli_and_normalized_links(capsys):

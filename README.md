@@ -183,7 +183,10 @@ The preview, readings and downloads update together. During an update the
 links are unavailable, so a slow response for an earlier slider position
 cannot export the wrong result. **Retry preview** keeps the current
 conditions after an error. **Reset to Preset** restores all original values.
-On narrow screens, the preview follows the controls.
+Both export links request a download in the browser, keeping the Studio
+open. For example, the Martian preset exports `martian-dust-array.png`
+and `martian-dust-array-analysis.json`. On narrow screens, the preview
+follows the controls.
 
 Run `python -m pytest -q tests/test_studio_page.py tests/test_studio_conditions.py`
 with Node.js on PATH to check the served script, preset controls,

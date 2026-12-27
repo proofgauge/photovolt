@@ -61,7 +61,7 @@ a[aria-disabled="true"] { opacity: .5; cursor: wait; }
 <div class="btns">
 <button id="resetBtn" type="button">Reset to Preset</button>
 <button id="retryBtn" type="button" hidden>Retry preview</button>
-<a id="dlPng" class="dl primary" href="#">Export PNG</a><a id="dlJson" class="dl" href="#">Export JSON</a>
+<a id="dlPng" class="dl primary" aria-disabled="true">Export PNG</a><a id="dlJson" class="dl" aria-disabled="true">Export JSON</a>
 </div>
 <div class="stats" id="stats" role="status" aria-live="polite">Loading telemetry...</div>
 </aside>
@@ -120,6 +120,9 @@ async function loadResult(query, version) {
     showResults(data);
     preview.src = image.src;
     preview.hidden = false;
+    const selected = new URLSearchParams(query).get("preset");
+    png.download = selected + ".png";
+    jsonLink.download = selected + "-analysis.json";
     png.href = image.src + "&download=1";
     jsonLink.href = "/api/analysis.json?" + query;
     for (const link of [png, jsonLink]) link.removeAttribute("aria-disabled");
@@ -152,6 +155,7 @@ function refresh() {
   if (pending) pending.abort();
   for (const link of [png, jsonLink]) {
     link.removeAttribute("href");
+    link.removeAttribute("download");
     link.setAttribute("aria-disabled", "true");
   }
   preview.hidden = true;
