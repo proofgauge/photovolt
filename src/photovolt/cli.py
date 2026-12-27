@@ -6,7 +6,9 @@ import argparse
 import json
 from pathlib import Path
 
-from .presets import PRESET_KEYS, analysis_json, get_preset, list_presets, simulate, telemetry
+from ._output import staged_output
+from .physics import optimize_tandem
+from .presets import PRESET_KEYS, Preset, analysis_json, list_presets, simulate, telemetry
 from .renderer import render_demo_gif, render_frame, render_proof_sheet
 from .studio import run_studio
 
@@ -19,6 +21,9 @@ def _sim_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--concentration", type=float, default=None, help="Solar concentration override (suns)")
     p.add_argument("--dust", type=float, default=None, help="Mars dust optical depth tau override")
     p.add_argument("--albedo", type=float, default=None, help="Rear ground albedo override (0..1)")
+    p.add_argument("--bifaciality", type=float, help="Rear-side response relative to front (0..1)")
+    p.add_argument("--nonradiative", type=float, help="Dark-current multiplier (1 = radiative limit)")
+    p.add_argument("--points", type=int, default=400, help="I-V samples including the MPP (minimum 3)")
 
 
 def _kw(args: argparse.Namespace) -> dict:
@@ -29,6 +34,9 @@ def _kw(args: argparse.Namespace) -> dict:
         "concentration": args.concentration,
         "dust_tau": args.dust,
         "albedo": args.albedo,
+        "bifaciality": args.bifaciality,
+        "nonradiative": args.nonradiative,
+        "points": args.points,
     }
 
 
@@ -48,8 +56,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_an = sub.add_parser("analyze", help="Print or export detailed-balance telemetry as JSON")
     _sim_args(p_an)
-    p_an.add_argument("--curves", action="store_true", help="Include I-V / P-V and spectrum curves")
-    p_an.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
+    p_opt = sub.add_parser("optimize", help="Search radiative efficiency over illuminated bandgaps")
+    p_opt.add_argument("--junctions", type=int, choices=(1, 2), default=2)
+    p_opt.add_argument("--bottom-eg", type=float, help="Hold the bottom bandgap fixed (eV, tandems)")
+    p_opt.add_argument("--spectrum", choices=("am15g", "am0", "mars"), default="am15g")
+    p_opt.add_argument("--temp", type=float, default=298.15, help="Cell temperature in K")
+    p_opt.add_argument("--concentration", type=float, default=1.0, help="Solar concentration in suns")
+    p_opt.add_argument("--dust", type=float, help="Mars dust optical depth tau")
+    p_opt.add_argument("--points", type=int, default=400, help="I-V samples after the search (minimum 3)")
+    for source in (p_an, p_opt):
+        source.add_argument("--curves", action="store_true", help="Include full I-V, P-V and spectrum arrays")
+        source.add_argument("-o", "--output", default=None, help="Output JSON path (default: stdout)")
 
     p_sheet = sub.add_parser("sheet", help="Render the 3x2 proof sheet of all presets")
     p_sheet.add_argument("-o", "--output", default="docs/proof-sheet.png")
@@ -64,29 +81,60 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run(args)
+    except (ValueError, OSError, OverflowError) as exc:
+        parser.error(str(exc))
+
+
+def _search(args: argparse.Namespace) -> Preset:
+    if args.dust is not None and args.spectrum != "mars":
+        raise ValueError("Dust optical depth applies only to the Mars spectrum")
+    dust = 0.5 if args.dust is None else args.dust
+    gaps, _ = optimize_tandem(
+        n=args.junctions, spectrum_name=args.spectrum, temp=args.temp,
+        concentration=args.concentration, bottom=args.bottom_eg, dust_tau=dust,
+    )
+    return Preset(
+        "radiative-search", "Radiative bandgap search", "Ideal junctions", gaps,
+        tuple(f"Ideal junction {i + 1}" for i in range(len(gaps))), args.spectrum,
+        temp=args.temp, concentration=args.concentration, dust_tau=dust,
+    )
+
+
+def _run(args: argparse.Namespace) -> int:
     if args.command == "list":
         for p in list_presets():
             gaps = "/".join(f"{g:.2f}" for g in p.bandgaps)
             print(f"{p.key:22s} | {p.spectrum:5s} | {gaps:16s} eV | {p.title} — {p.tagline}")
         return 0
-    if args.command == "render":
-        get_preset(args.preset)
+    if args.command in ("render", "analyze"):
         p, res = simulate(args.preset, **_kw(args))
-        img = render_frame(p, res, args.width, args.height)
+    elif args.command == "optimize":
+        p, res = simulate(_search(args), points=args.points)
+    if args.command == "render":
         out = Path(args.output)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        with staged_output(out, ".png") as staged:
+            render_frame(p, res, args.width, args.height).save(staged, format="PNG")
         print(f"Rendered PNG: {out} ({args.width}x{args.height}) {json.dumps(telemetry(p, res))}")
         return 0
-    if args.command == "analyze":
-        p, res = simulate(args.preset, **_kw(args))
+    if args.command in ("analyze", "optimize"):
         data = analysis_json(p, res) if args.curves else telemetry(p, res)
-        text = json.dumps(data, indent=1)
-        if args.output:
+        if args.command == "optimize":
+            data["preset"] = None
+            data["optimization"] = {
+                "junctions": args.junctions,
+                "fixed_bottom_ev": args.bottom_eg,
+                "objective": "radiative efficiency",
+                "method": "sampled peaks with golden-section refinement",
+            }
+        text = json.dumps(data, indent=1, allow_nan=False)
+        if args.output and args.output != "-":
             out = Path(args.output)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(text, encoding="utf-8")
+            with staged_output(out, ".json") as staged:
+                staged.write_text(text, encoding="utf-8")
             print(f"Exported analysis JSON: {out}")
         else:
             print(text)

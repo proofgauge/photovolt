@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from ._output import staged_output
 from .physics import HC_EV_NM, CellResult, spectrum, sq_curve
 from .presets import PRESET_LIST, Preset, simulate, telemetry
 
@@ -108,6 +109,15 @@ def render_frame(
     banner: str | None = None,
     sq_inset: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Image.Image:
+    if width <= 0 or height <= 0:
+        raise ValueError("Chart dimensions must be positive")
+    if width < 480 or 16 * height < 9 * width:
+        # At smaller sizes the minimum font size pushes labels into one another.
+        # Fit a complete chart onto the requested canvas, including wide banners.
+        draw_w = max(480, min(width, 16 * height // 9))
+        draw_h = max((9 * draw_w + 15) // 16, min(draw_w, round(draw_w * height / width)))
+        chart = render_frame(p, res, draw_w, draw_h, banner, sq_inset)
+        return ImageOps.pad(chart, (width, height), method=Image.Resampling.LANCZOS, color=BG)
     s = width / 960.0
     img = Image.new("RGB", (width, height), BG)
     d = ImageDraw.Draw(img, "RGBA")
@@ -123,11 +133,11 @@ def render_frame(
     bw = d.textlength(brand, font=_mono(fs(12)))
     d.text((width - bw - int(18 * s), int(12 * s)), brand, fill=AMBER, font=_mono(fs(12)))
     spec_lbl = SPECTRUM_LABEL.get(p.spectrum, p.spectrum)
-    cond = f"{spec_lbl} · {p.concentration:g}x · {p.temp:.0f} K"
+    cond = f"{spec_lbl} · {p.concentration:g}x · {p.temp:g} K"
     if p.spectrum == "mars":
         cond += f" · dust tau {p.dust_tau:g}"
     if res.gain > 1.0:
-        cond += f" · rear +{(res.gain - 1.0) * 100:.0f}%"
+        cond += f" · rear +{(res.gain - 1.0) * 100:g}%"
     cw = d.textlength(cond, font=_mono(fs(12)))
     d.text((width - cw - int(18 * s), int(31 * s)), cond, fill=CYAN, font=_mono(fs(12)))
 
@@ -136,15 +146,17 @@ def render_frame(
     hud_top = height - hud_h
     d.rectangle([0, hud_top, width, height], fill=(10, 13, 20))
     d.line([(0, hud_top), (width, hud_top)], fill=(40, 46, 64), width=1)
-    gaps = " / ".join(f"{g:.2f}" for g in res.bandgaps)
+    separator = "/" if len(res.bandgaps) > 2 else " / "
+    gaps = separator.join(f"{g:.2f}" for g in res.bandgaps)
+    jscale, junit = (1e-3, "A/cm²") if res.jsc >= 1000 else (1.0, "mA/cm²")
     cells = [
         ("EFFICIENCY", f"{res.efficiency * 100:.2f}%", AMBER),
         ("SQ LIMIT", f"{res.sq_efficiency * 100:.2f}%", (255, 214, 140)),
         ("Voc", f"{res.voc:.3f} V", TEXT),
-        ("Jsc", f"{res.jsc:.2f}" if res.jsc < 1000 else f"{res.jsc / 1000:.2f}k", TEXT),
+        (f"Jsc {junit}", f"{res.jsc * jscale:.2f}", TEXT),
         ("FILL FACTOR", f"{res.ff * 100:.1f}%", TEXT),
         ("BANDGAP eV", gaps, CYAN),
-        ("TEMP", f"{p.temp:.0f} K", TEXT),
+        ("TEMP", f"{p.temp:g} K", TEXT),
     ]
     n = len(cells)
     cw_ = width / n
@@ -153,9 +165,8 @@ def render_frame(
         if i:
             d.line([(cx, hud_top + 12 * s), (cx, height - 12 * s)], fill=(36, 42, 58), width=1)
         lf = _font(fs(10))
-        lab2 = lab + (" mA/cm²" if lab == "Jsc" else "")
-        lw = d.textlength(lab2, font=lf)
-        d.text((cx + (cw_ - lw) / 2, hud_top + 9 * s), lab2, fill=MUTED, font=lf)
+        lw = d.textlength(lab, font=lf)
+        d.text((cx + (cw_ - lw) / 2, hud_top + 9 * s), lab, fill=MUTED, font=lf)
         vf = _mono(fs(18 if len(val) < 12 else 14))
         vw = d.textlength(val, font=vf)
         d.text((cx + (cw_ - vw) / 2, hud_top + 28 * s), val, fill=col, font=vf)
@@ -257,11 +268,13 @@ def render_frame(
         d.text((lx, ly), lab, fill=col, font=lf)
 
     # panel title + legend
-    d.text((left, top1 - 20 * s), "SOLAR SPECTRUM & ABSORPTION", fill=TEXT, font=_font(fs(12), bold=True))
+    compact = width < 640
+    title = "ABSORPTION" if compact else "SOLAR SPECTRUM & ABSORPTION"
+    d.text((left, top1 - 20 * s), title, fill=TEXT, font=_font(fs(12), bold=True))
     legend = []
     for i in range(len(gaps_sorted)):
         nm = p.materials[i] if i < len(p.materials) else f"J{i + 1}"
-        legend.append((SUBCELL_COLORS[i % 3], f"{nm} absorbed"))
+        legend.append((SUBCELL_COLORS[i % 3], nm if compact else f"{nm} absorbed"))
     legend += [(THERM, "thermalization"), (TRANS, "sub-bandgap transmitted")]
     lf = _font(fs(10))
     total = sum(d.textlength(t, font=lf) + 20 * s for _, t in legend)
@@ -298,7 +311,6 @@ def render_frame(
     vmax = res.voc * 1.06
     jmax = float(res.current.max()) * 1.15
     pmax = float(res.power.max()) * 1.35
-    jscale, junit = (1e-3, "A/cm²") if jmax > 1000 else (1.0, "mA/cm²")
     pscale, punit = (1e-3, "W/cm²") if pmax > 1000 else (1.0, "mW/cm²")
     vx = lambda v: left + v / vmax * (right - left)  # noqa: E731
     jy = lambda j: bot2 - j / jmax * (bot2 - top2)  # noqa: E731
@@ -367,15 +379,16 @@ def render_frame(
     lf = _mono(fs(11))
     tw = d.textlength(lab, font=lf)
     # fixed slot in the empty band between the I-V plateau and the rising P-V ramp
-    tx = left + 0.40 * (right - left)
-    ty = top2 + 0.40 * (bot2 - top2)
+    tx = left + 0.30 * (right - left)
+    ty = top2 + 0.28 * (bot2 - top2)
     d.rectangle([tx - 3 * s, ty - 2 * s, tx + tw + 3 * s, ty + 14 * s], fill=(7, 9, 14, 200))
     d.text((tx, ty), lab, fill=(255, 226, 160), font=lf)
 
     d.text((left, top2 - 20 * s), "I-V & P-V CHARACTERISTICS", fill=TEXT, font=_font(fs(12), bold=True))
     legend = [(CYAN, "I-V"), (AMBER, "P-V"), ((255, 236, 180), "MPPT")]
     if len(res.subcells) > 1:
-        legend.append((MUTED, "subcell Jsc " + " / ".join(f"{c.jsc:.1f}" if c.jsc < 1000 else f"{c.jsc / 1000:.1f}k" for c in res.subcells)))
+        values = " / ".join(f"{c.jsc * jscale:.1f}" for c in res.subcells)
+        legend.append((MUTED, f"subcell Jsc {values} {junit}"))
     lf = _font(fs(10))
     total = sum(d.textlength(t, font=lf) + 20 * s for _, t in legend)
     lx = right - total
@@ -392,6 +405,13 @@ def render_preset(key: str, width: int = 960, height: int = 600, **overrides) ->
 
 
 def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
+    out = Path(output)
+    with staged_output(out, ".png") as staged:
+        _proof_sheet().save(staged, format="PNG")
+    return out
+
+
+def _proof_sheet() -> Image.Image:
     tw, th = 800, 500
     cols, rows = 3, 2
     pad, header = 18, 76
@@ -411,10 +431,7 @@ def render_proof_sheet(output: str | Path = "docs/proof-sheet.png") -> Path:
         y = header + pad + r * (th + pad)
         sheet.paste(tile, (x, y))
         ImageDraw.Draw(sheet).rectangle([x, y, x + tw - 1, y + th - 1], outline=(44, 52, 72), width=1)
-    out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out, format="PNG")
-    return out
+    return sheet
 
 
 def demo_frames(n_single: int = 30, n_tandem: int = 30) -> list[Image.Image]:
@@ -427,7 +444,7 @@ def demo_frames(n_single: int = 30, n_tandem: int = 30) -> list[Image.Image]:
     sweep = np.concatenate([np.linspace(0.75, 2.1, n_single), np.linspace(2.1, 0.75, n_single // 3)])
     for eg in sweep:
         p = replace(base, key="sq-sweep", title="Shockley-Queisser Sweep", nonradiative=1.0,
-                    tagline="Single-junction c-Si bandgap swept across the detailed-balance peak",
+                    tagline="Single-junction bandgap sweep at the radiative limit",
                     bandgaps=(float(eg),), materials=("Eg",))
         _, res = simulate(p)
         frames.append(render_frame(p, res, 480, 270, banner=f"Eg = {eg:.2f} eV", sq_inset=(egs, effs)))
@@ -443,11 +460,11 @@ def demo_frames(n_single: int = 30, n_tandem: int = 30) -> list[Image.Image]:
 
 
 def render_demo_gif(output: str | Path = "docs/demo.gif") -> Path:
-    imgs = demo_frames()
-    pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
     out = Path(output)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    pal[0].save(out, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=True)
+    with staged_output(out, ".gif") as staged:
+        imgs = demo_frames()
+        pal = [im.quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE) for im in imgs]
+        pal[0].save(staged, save_all=True, append_images=pal[1:], duration=100, loop=0, optimize=True)
     return out
 
 
